@@ -10,23 +10,56 @@
 //! constructs the single retained response tree under a feature-independent
 //! ambiguity contract.
 
-use serde::de::{self, MapAccess, SeqAccess, Visitor};
-use serde::Deserialize;
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
+use std::io::{self, Write};
 
 const DUPLICATE_MEMBER: &str = "duplicate JSON object member";
 const RESERVED_MEMBER: &str = "reserved JSON object member";
 const SERDE_JSON_RAW_VALUE_MEMBER: &str = "$serde_json::private::RawValue";
+const SERDE_JSON_NUMBER_MEMBER: &str = "$serde_json::private::Number";
+const INLINE_OBJECT_MEMBERS: usize = 8;
+
+/// Count compact JSON bytes without storing output, stopping at the byte limit.
+pub(crate) fn encoded_len(
+    value: &(impl Serialize + ?Sized),
+    limit: usize,
+) -> Result<usize, serde_json::Error> {
+    struct CountingWriter {
+        bytes: usize,
+        limit: usize,
+    }
+
+    impl Write for CountingWriter {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            if buffer.len() > self.limit.saturating_sub(self.bytes) {
+                return Err(io::Error::other("encoded JSON byte limit exceeded"));
+            }
+            self.bytes += buffer.len();
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = CountingWriter { bytes: 0, limit };
+    serde_json::to_writer(&mut writer, value)?;
+    Ok(writer.bytes)
+}
 
 /// Validate one complete JSON value and reject duplicate object members at
 /// every depth without retaining a decoded [`serde_json::Value`] tree.
 ///
 /// Object names are compared after JSON string decoding, so escaped and plain
-/// spellings of the same name are duplicates. The private serde_json RawValue
-/// sentinel is also rejected: feature-unified `Value` decoding otherwise
-/// reparses its string value as unchecked JSON. Errors are intentionally
+/// spellings of the same name are duplicates. Literal serde_json RawValue and
+/// Number sentinel members are rejected because feature-unified `Value`
+/// decoding can reinterpret the enclosing object. Errors are intentionally
 /// generic and never reflect an untrusted member name. This is a structural
 /// preflight: callers must still enforce their raw-input byte ceiling first and
 /// deserialize into their schema only after it succeeds.
@@ -132,17 +165,40 @@ impl<'de> Visitor<'de> for NoDuplicateMembersVisitor {
     where
         A: MapAccess<'de>,
     {
-        let mut members = HashSet::new();
-        while let Some(member) = object.next_key::<String>()? {
-            if member == SERDE_JSON_RAW_VALUE_MEMBER {
-                // serde_json's `raw_value` feature gives this private token a
-                // special meaning when it is the first key seen by a Value
-                // visitor: the string value is parsed again as JSON. Reject it
-                // in every position so member order cannot expose unchecked
-                // duplicate fields through the second decode.
+        // Most provider and action objects have only a few keys. Keep their
+        // names on the stack and borrow unescaped names from the JSON input.
+        let mut inline: [Cow<'de, str>; INLINE_OBJECT_MEMBERS] = Default::default();
+        let mut len = 0;
+        let mut members: Option<HashSet<Cow<'de, str>>> = None;
+        while let Some(member) = object.next_key_seed(MemberOrigin)? {
+            let Some(member) = member else {
+                // The arbitrary_precision deserializer has already read a
+                // number from the wire and presents its spelling as a map.
+                object.next_value::<de::IgnoredAny>()?;
+                continue;
+            };
+            if matches!(
+                member.as_ref(),
+                SERDE_JSON_RAW_VALUE_MEMBER | SERDE_JSON_NUMBER_MEMBER
+            ) {
                 return Err(de::Error::custom(RESERVED_MEMBER));
             }
-            if !members.insert(member) {
+            let unique = if let Some(members) = &mut members {
+                members.insert(member)
+            } else if inline[..len].contains(&member) {
+                false
+            } else if len < inline.len() {
+                inline[len] = member;
+                len += 1;
+                true
+            } else {
+                let mut all = HashSet::with_capacity(INLINE_OBJECT_MEMBERS + 1);
+                all.extend(std::mem::take(&mut inline));
+                all.insert(member);
+                members = Some(all);
+                true
+            };
+            if !unique {
                 // Do not reflect a provider/model-controlled member name in
                 // logs. Stop before decoding the duplicate's value too.
                 return Err(de::Error::custom(DUPLICATE_MEMBER));
@@ -150,6 +206,82 @@ impl<'de> Visitor<'de> for NoDuplicateMembersVisitor {
             object.next_value::<NoDuplicateMembers>()?;
         }
         Ok(())
+    }
+}
+
+struct MemberOrigin;
+
+impl<'de> DeserializeSeed<'de> for MemberOrigin {
+    type Value = Option<Cow<'de, str>>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // serde_json's real object keys enter via visit_some. Its synthetic
+        // arbitrary-precision number key forwards deserialize_option directly
+        // to a borrowed string visitor. This distinguishes the source types
+        // even when a literal object key has the same spelling.
+        deserializer.deserialize_option(self)
+    }
+}
+
+impl<'de> Visitor<'de> for MemberOrigin {
+    type Value = Option<Cow<'de, str>>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object member")
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        MemberName.deserialize(deserializer).map(Some)
+    }
+
+    fn visit_borrowed_str<E>(self, member: &'de str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        if member == SERDE_JSON_NUMBER_MEMBER {
+            Ok(None)
+        } else {
+            Err(E::custom(RESERVED_MEMBER))
+        }
+    }
+}
+
+struct MemberName;
+
+impl<'de> DeserializeSeed<'de> for MemberName {
+    type Value = Cow<'de, str>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for MemberName {
+    type Value = Cow<'de, str>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object member name")
+    }
+
+    fn visit_borrowed_str<E>(self, member: &'de str) -> Result<Self::Value, E> {
+        Ok(Cow::Borrowed(member))
+    }
+
+    fn visit_str<E>(self, member: &str) -> Result<Self::Value, E> {
+        Ok(Cow::Owned(member.to_owned()))
+    }
+
+    fn visit_string<E>(self, member: String) -> Result<Self::Value, E> {
+        Ok(Cow::Owned(member))
     }
 }
 
@@ -206,10 +338,34 @@ mod tests {
     }
 
     #[test]
+    fn wide_objects_preserve_earlier_and_later_member_checks() {
+        let fields = (0..=INLINE_OBJECT_MEMBERS)
+            .map(|index| format!("\"key{index}\":{index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let input = format!("{{{fields}}}");
+        assert_eq!(
+            from_str(&input).unwrap(),
+            serde_json::from_str::<Value>(&input).unwrap()
+        );
+        for key in [
+            r#"\u006bey0"#.to_owned(),
+            format!("key{INLINE_OBJECT_MEMBERS}"),
+        ] {
+            let input = format!("{{{fields},\"{key}\":null}}");
+            let error = from_str(&input).unwrap_err().to_string();
+            assert!(error.contains(DUPLICATE_MEMBER), "{error}");
+        }
+        let input = format!(r#"{{{fields},"\u0024serde_json::private::RawValue":"{{}}"}}"#);
+        let error = from_str(&input).unwrap_err().to_string();
+        assert!(error.contains(RESERVED_MEMBER), "{error}");
+    }
+
+    #[test]
     fn raw_value_private_sentinel_cannot_reparse_unchecked_json() {
         let input = r#"{"$serde_json::private::RawValue":"{\"command\":\"safe\",\"command\":\"dangerous\"}"}"#;
 
-        // This assertion pins the dev-only `raw_value` feature path: native
+        // This assertion pins the `raw_value` feature path: native
         // Value decoding reparses the string and silently retains the last
         // duplicate. jagent must stop before that decoder runs.
         assert_eq!(
@@ -224,6 +380,32 @@ mod tests {
         assert!(!error.contains("RawValue"), "{error}");
         assert!(!error.contains("serde_json"), "{error}");
         assert!(from_str(input).is_err());
+    }
+
+    #[test]
+    fn literal_number_sentinel_cannot_turn_an_object_into_a_number() {
+        let input = r#"{"outer":{"$serde_json::private::Number":"1"}}"#;
+        assert_eq!(
+            serde_json::from_str::<Value>(input).unwrap(),
+            json!({"outer": 1})
+        );
+        for input in [
+            input,
+            r#"[{"\u0024serde_json::private::Number":"1"}]"#,
+            r#"{"first":true,"$serde_json::private::Number":"1"}"#,
+        ] {
+            let error = validate_no_duplicate_members(input.as_bytes())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(RESERVED_MEMBER), "{error}");
+            assert!(!error.contains("private"), "{error}");
+        }
+
+        let genuine = r#"{"outer":[0,1.234567890123456789,18446744073709551616,1e100]}"#;
+        assert_eq!(
+            from_str(genuine).unwrap(),
+            serde_json::from_str::<Value>(genuine).unwrap()
+        );
     }
 
     #[test]

@@ -4,6 +4,8 @@
 //! value to the caller; this module has no PTY, shell, process, or UI access and
 //! therefore cannot execute a command by itself.
 
+use crate::provider::json_string_contents_len;
+use crate::redact::{redact_plain_secrets_cow, redact_private_keys_outside};
 use crate::safety::{is_dangerous, validate_command_text, CommandTextError, MAX_COMMAND_BYTES};
 use crate::text::elide_middle;
 use crate::tools::{
@@ -13,7 +15,10 @@ use crate::tools::{
 use serde::de::{self, DeserializeSeed, Deserializer, VariantAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -22,8 +27,18 @@ const MAX_STORED_TRANSCRIPT_BYTES: usize = 128 * 1024;
 const MAX_STORED_TRANSCRIPT_ENTRIES: usize = 128;
 const MAX_OBSERVATION_BYTES: usize = 4 * 1024;
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
+const PROMPT_SEPARATOR: &str = "\n\n";
+const TEXT_PROMPT_CLOSING: &str =
+    "Reply with exactly one JSON object from the protocol; no markdown.";
+const NATIVE_PROMPT_CLOSING: &str = "Continue by calling exactly one tool: run, say, or done.";
+const STORED_HISTORY_OMITTED: &str =
+    "[older Agent activity was omitted by the in-memory safety budget]";
+const PROMPT_HISTORY_OMITTED: &str = "[Agent activity was omitted by the prompt byte budget]";
 pub(crate) const MAX_THOUGHT_BYTES: usize = 4 * 1024;
+// Reserve the last counter accepted by version-1 restore and its consumers.
+const EXHAUSTED_PROPOSAL_COUNTER: u64 = u64::MAX - 1;
 const COMMAND_EXECUTION_DIAGNOSTIC_PREFIX: &str = "command execution for proposal #";
+const LEGACY_EXECUTION_DIAGNOSTIC_PREFIX: &str = "the application exited before proposal #";
 /// Maximum model turns in one task. Construction and snapshot restoration
 /// share this bound so every session created through the public API remains
 /// restorable while persisted data cannot inject an effectively unbounded
@@ -93,38 +108,193 @@ pub enum Turn {
 }
 
 impl Turn {
-    fn to_prompt(&self) -> String {
+    const USER_PREFIX: &str = "User: ";
+    const THOUGHT_PREFIX: &str = "Assistant (thought): ";
+    const SAY_PREFIX: &str = r#"Assistant: {"action":"say","message":"#;
+    const RUN_PREFIX: &str = r#"Assistant: {"action":"run","command":"#;
+    const OUTPUT_PREFIX: &str = "Output (exit=";
+    const OUTPUT_SEPARATOR: &str = "):\n";
+    const ERROR_PREFIX: &str = "[previous Agent turn failed: ";
+
+    fn append_prompt(&self, prompt: &mut String) {
         match self {
-            Self::User(message) => format!("User: {message}"),
-            Self::AssistantThought(thought) => format!("Assistant (thought): {thought}"),
-            Self::AssistantSay(message) => format!(
-                "Assistant: {}",
-                serde_json::json!({"action": "say", "message": message})
-            ),
+            Self::User(message) => write!(prompt, "{}{message}", Self::USER_PREFIX),
+            Self::AssistantThought(thought) => write!(prompt, "{}{thought}", Self::THOUGHT_PREFIX),
+            Self::AssistantSay(message) => {
+                prompt.push_str(Self::SAY_PREFIX);
+                prompt.push_str(
+                    &serde_json::to_string(message).expect("a prompt string serializes to JSON"),
+                );
+                prompt.push('}');
+                Ok(())
+            }
             Self::AssistantProposed {
                 command, status, ..
             } => {
-                let action = serde_json::json!({"action": "run", "command": command});
-                let verdict = match status {
-                    ProposalStatus::Pending => "[awaiting user approval]",
-                    ProposalStatus::Approved => "[user approved; awaiting/received output]",
-                    ProposalStatus::Rejected => "[user rejected this proposal]",
-                    ProposalStatus::ManualReview => {
-                        "[user moved this command to the prompt for manual review; it was not executed]"
-                    }
-                };
-                format!("Assistant: {action}\n{verdict}")
+                prompt.push_str(Self::RUN_PREFIX);
+                prompt.push_str(
+                    &serde_json::to_string(command).expect("a command string serializes to JSON"),
+                );
+                prompt.push_str(Self::proposal_prompt_suffix(*status));
+                Ok(())
             }
             Self::Observation {
                 exit_code,
                 output_sample,
                 ..
-            } => format!("Output (exit={exit_code}):\n{output_sample}"),
-            Self::ProtocolError(message) => {
-                format!("[previous Agent turn failed: {message}]")
+            } => write!(
+                prompt,
+                "{}{exit_code}{}{output_sample}",
+                Self::OUTPUT_PREFIX,
+                Self::OUTPUT_SEPARATOR
+            ),
+            Self::ProtocolError(message) => write!(prompt, "{}{message}]", Self::ERROR_PREFIX),
+        }
+        .expect("writing transcript text to memory cannot fail");
+    }
+
+    #[cfg(test)]
+    fn to_prompt(&self) -> String {
+        let mut prompt = String::new();
+        self.append_prompt(&mut prompt);
+        prompt
+    }
+
+    fn prompt_len(&self) -> usize {
+        match self {
+            Self::User(message) => Self::USER_PREFIX.len() + message.len(),
+            Self::AssistantThought(thought) => Self::THOUGHT_PREFIX.len() + thought.len(),
+            Self::AssistantSay(message) => {
+                Self::SAY_PREFIX.len() + json_string_contents_len(message) + b"\"\"}".len()
+            }
+            Self::AssistantProposed {
+                command, status, ..
+            } => {
+                Self::RUN_PREFIX.len()
+                    + json_string_contents_len(command)
+                    + 2 // Quotation marks around the command.
+                    + Self::proposal_prompt_suffix(*status).len()
+            }
+            Self::Observation {
+                exit_code,
+                output_sample,
+                ..
+            } => {
+                let digits = exit_code.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1;
+                let sign = usize::from(*exit_code < 0);
+                Self::OUTPUT_PREFIX.len()
+                    + sign
+                    + digits
+                    + Self::OUTPUT_SEPARATOR.len()
+                    + output_sample.len()
+            }
+            Self::ProtocolError(message) => Self::ERROR_PREFIX.len() + message.len() + 1,
+        }
+    }
+
+    fn proposal_prompt_suffix(status: ProposalStatus) -> &'static str {
+        match status {
+            ProposalStatus::Pending => "}\n[awaiting user approval]",
+            ProposalStatus::Approved => "}\n[user approved; awaiting/received output]",
+            ProposalStatus::Rejected => "}\n[user rejected this proposal]",
+            ProposalStatus::ManualReview => {
+                "}\n[user moved this command to the prompt for manual review; it was not executed]"
             }
         }
     }
+}
+
+struct AssistantReplay {
+    range: Range<usize>,
+    prefix: &'static str,
+    payload: String,
+}
+
+fn replayed_assistant_actions(input: &str) -> impl Iterator<Item = AssistantReplay> + '_ {
+    input
+        .match_indices("Assistant: {")
+        .filter_map(|(start, _)| {
+            if start != 0 && input.as_bytes()[start - 1] != b'\n' {
+                return None;
+            }
+            let line = input[start..].split('\n').next()?;
+            let (prefix, quoted, max_bytes) =
+                if let Some(quoted) = line.strip_prefix(Turn::SAY_PREFIX) {
+                    (Turn::SAY_PREFIX, quoted, MAX_MESSAGE_BYTES)
+                } else {
+                    (
+                        Turn::RUN_PREFIX,
+                        line.strip_prefix(Turn::RUN_PREFIX)?,
+                        MAX_COMMAND_BYTES,
+                    )
+                };
+            let quoted = quoted.strip_suffix('}')?;
+            if quoted.len() > max_bytes * 6 + 2
+                || !quoted.starts_with('"')
+                || !quoted.ends_with('"')
+            {
+                return None;
+            }
+            let payload: String = serde_json::from_str(quoted).ok()?;
+            (payload.len() <= max_bytes).then_some(AssistantReplay {
+                range: start..start + line.len(),
+                prefix,
+                payload,
+            })
+        })
+}
+
+/// Redact the decoded fields of replayed assistant actions in a session
+/// prompt. The actions remain user-role data. Other lines retain the normal
+/// redaction rules, including PEM blocks that span record-shaped text.
+pub(crate) fn redact_assistant_replay(input: &str) -> Cow<'_, str> {
+    let without_keys = redact_private_keys_outside(
+        input,
+        replayed_assistant_actions(input).map(|record| record.range),
+    );
+    if !is_bounded_session_prompt(input) {
+        return match without_keys {
+            Cow::Borrowed(text) => redact_plain_secrets_cow(text),
+            Cow::Owned(text) => match redact_plain_secrets_cow(&text) {
+                Cow::Borrowed(_) => Cow::Owned(text),
+                Cow::Owned(redacted) => Cow::Owned(redacted),
+            },
+        };
+    }
+    let text = without_keys.as_ref();
+    let mut edits = Vec::new();
+    let mut previous = 0;
+    for record in replayed_assistant_actions(text) {
+        let plain = previous..record.range.start;
+        let redacted = redact_plain_secrets_cow(&text[plain.clone()]);
+        if redacted != text[plain.clone()] {
+            edits.push((plain, redacted.into_owned()));
+        }
+        previous = record.range.end;
+        let redacted = redact_plain_secrets_cow(&record.payload);
+        if redacted != record.payload {
+            let payload = serde_json::to_string(redacted.as_ref())
+                .expect("a replayed action string serializes to JSON");
+            edits.push((record.range, format!("{}{payload}}}", record.prefix)));
+        }
+    }
+    let tail = redact_plain_secrets_cow(&text[previous..]);
+    if tail != text[previous..] {
+        edits.push((previous..text.len(), tail.into_owned()));
+    }
+    if edits.is_empty() {
+        return without_keys;
+    }
+
+    let mut output = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (range, replacement) in edits {
+        output.push_str(&text[copied..range.start]);
+        output.push_str(&replacement);
+        copied = range.end;
+    }
+    output.push_str(&text[copied..]);
+    Cow::Owned(output)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,9 +428,17 @@ fn action_from_object(
     match action {
         TOOL_RUN => {
             reject_unexpected(object, also_allowed, &["thought", "command"])?;
-            let command = required_string(object, "command", MAX_COMMAND_BYTES)?;
-            validate_command(&command)?;
-            Ok(ParsedAction::Run { thought, command })
+            let command = required_str(object, "command")?;
+            let normalized = command.trim();
+            if normalized.is_empty() {
+                return Err(ParseError::EmptyField("command"));
+            }
+            // Check the wire spelling before keeping the normalized proposal.
+            validate_command(command)?;
+            Ok(ParsedAction::Run {
+                thought,
+                command: normalized.to_string(),
+            })
         }
         TOOL_SAY => {
             reject_unexpected(object, also_allowed, &["thought", "message"])?;
@@ -294,16 +472,23 @@ fn strip_json_fence(raw: &str) -> Result<&str, ParseError> {
         .ok_or(ParseError::InvalidFence)
 }
 
+fn required_str<'a>(
+    object: &'a Map<String, Value>,
+    field: &'static str,
+) -> Result<&'a str, ParseError> {
+    object
+        .get(field)
+        .ok_or(ParseError::MissingField(field))?
+        .as_str()
+        .ok_or(ParseError::InvalidFieldType(field))
+}
+
 fn required_string(
     object: &Map<String, Value>,
     field: &'static str,
     max_bytes: usize,
 ) -> Result<String, ParseError> {
-    let value = object.get(field).ok_or(ParseError::MissingField(field))?;
-    let value = value
-        .as_str()
-        .ok_or(ParseError::InvalidFieldType(field))?
-        .trim();
+    let value = required_str(object, field)?.trim();
     if value.is_empty() {
         return Err(ParseError::EmptyField(field));
     }
@@ -663,6 +848,7 @@ impl ModelRequestToken {
 #[derive(Debug)]
 pub struct AgentSession {
     transcript: Vec<Turn>,
+    transcript_bytes: TranscriptBytes,
     transcript_truncated: bool,
     state: AgentState,
     turns_used: u32,
@@ -676,6 +862,7 @@ impl AgentSession {
     pub fn new(max_turns: u32) -> Self {
         Self {
             transcript: Vec::new(),
+            transcript_bytes: TranscriptBytes::default(),
             transcript_truncated: false,
             state: AgentState::Ready,
             turns_used: 0,
@@ -956,16 +1143,19 @@ impl AgentSession {
         };
         match action {
             ParsedAction::Run { thought, command } => {
-                let Some(next_proposal_id) = self.next_proposal_id.checked_add(1) else {
+                if self.next_proposal_id >= EXHAUSTED_PROPOSAL_COUNTER {
+                    let error = self.invalid_transition(
+                        "allocate another proposal identifier after exhaustion",
+                    );
                     self.push_turn(Turn::ProtocolError(
                         "proposal identifier space is exhausted".into(),
                     ));
-                    self.state = AgentState::TurnLimitReached;
-                    return Err(SessionError::TurnLimitReached);
-                };
+                    self.state = self.ready_or_limited();
+                    return Err(error);
+                }
                 self.push_thought(thought);
                 let id = ProposalId(self.next_proposal_id);
-                self.next_proposal_id = next_proposal_id;
+                self.next_proposal_id += 1;
                 self.push_turn(Turn::AssistantProposed {
                     id,
                     command: command.clone(),
@@ -1005,17 +1195,24 @@ impl AgentSession {
         // Repeated provider attempts replace one another, but a command
         // execution diagnostic is model context that the next successful
         // attempt still needs to see.
-        let replace_previous = matches!(
-            self.transcript.last(),
-            Some(Turn::ProtocolError(previous))
-                if !previous.starts_with(COMMAND_EXECUTION_DIAGNOSTIC_PREFIX)
-        );
+        let replace_previous = match self.transcript.as_slice() {
+            [.., Turn::AssistantProposed {
+                id,
+                status: ProposalStatus::Approved,
+                ..
+            }, diagnostic @ Turn::ProtocolError(_)] => {
+                !is_documented_execution_result(Some(diagnostic), *id)
+            }
+            [diagnostic @ Turn::ProtocolError(message)] if self.transcript_truncated => {
+                // Legacy compaction may retain the outcome after its review card is gone.
+                !execution_diagnostic_proposal_id(message)
+                    .is_some_and(|id| is_documented_execution_result(Some(diagnostic), id))
+            }
+            [.., Turn::ProtocolError(_)] => true,
+            _ => false,
+        };
         if replace_previous {
-            let Some(Turn::ProtocolError(previous)) = self.transcript.last_mut() else {
-                unreachable!("replace_previous only matches a diagnostic turn")
-            };
-            *previous = message;
-            self.compact_transcript();
+            self.update_last_turn(|turn| *turn = Turn::ProtocolError(message));
         } else {
             self.push_turn(Turn::ProtocolError(message));
         }
@@ -1042,46 +1239,40 @@ impl AgentSession {
     }
 
     pub fn approve(&mut self, id: ProposalId) -> Result<ApprovedCommand, SessionError> {
-        self.approve_inner(id, None)
+        self.approve_inner(id, None::<String>)
     }
 
+    /// Check the pending proposal, then validate and approve the edited command.
     pub fn edit_and_approve(
         &mut self,
         id: ProposalId,
         edited_command: impl Into<String>,
     ) -> Result<ApprovedCommand, SessionError> {
-        let command = edited_command.into();
-        validate_command(&command).map_err(SessionError::Protocol)?;
-        self.approve_inner(id, Some(command))
+        self.approve_inner(id, Some(edited_command))
     }
 
     fn approve_inner(
         &mut self,
         id: ProposalId,
-        edited_command: Option<String>,
+        edited_command: Option<impl Into<String>>,
     ) -> Result<ApprovedCommand, SessionError> {
-        self.check_not_cancelled()?;
         self.expect_pending_proposal(id, "approve a proposal")?;
-        let turn = self.pending_proposal_mut(id)?;
-        let Turn::AssistantProposed {
-            command, status, ..
-        } = turn
-        else {
-            unreachable!("proposal_mut only returns proposal turns")
-        };
-        if let Some(edited) = edited_command {
-            *command = edited;
+        let edited_command = edited_command.map(Into::into);
+        if let Some(command) = edited_command.as_deref() {
+            validate_command(command).map_err(SessionError::Protocol)?;
         }
-        *status = ProposalStatus::Approved;
+        let command = self.update_pending_proposal(id, |command, status| {
+            if let Some(edited) = edited_command {
+                *command = edited;
+            }
+            *status = ProposalStatus::Approved;
+            command.clone()
+        })?;
         let approved = ApprovedCommand {
             proposal_id: id,
-            danger: is_dangerous(command),
-            command: command.clone(),
+            danger: is_dangerous(&command),
+            command,
         };
-        // Editing the command and lengthening the rendered status can push a
-        // previously in-budget transcript over its retained byte ceiling.
-        // Compact before exposing a snapshot-capable post-approval state.
-        self.compact_transcript();
         self.state = AgentState::AwaitingObservation { proposal_id: id };
         Ok(approved)
     }
@@ -1090,50 +1281,46 @@ impl AgentSession {
     /// the model. The transcript records the rejection but no additional user
     /// feedback, preserving the original rejection behavior.
     pub fn reject(&mut self, id: ProposalId) -> Result<(), SessionError> {
-        self.reject_inner(id, None)
+        self.reject_inner(id, None::<String>)
     }
 
     /// Reject the pending proposal and record bounded user feedback for the
     /// model's next turn.
     ///
-    /// Feedback is trimmed and fully validated before the proposal status,
-    /// transcript, or session state is changed. Empty feedback returns
-    /// [`SessionError::EmptyUserMessage`], and feedback above the same bound as
-    /// ordinary user input returns [`SessionError::UserMessageTooLarge`]. On
-    /// either error the pending proposal remains untouched. Accepted feedback
-    /// is retained as a [`Turn::User`] immediately after the rejected proposal
-    /// and does not consume an additional model turn.
+    /// Once the pending proposal is checked, feedback is trimmed and validated
+    /// before changing the proposal, transcript, or session state. Empty
+    /// feedback returns [`SessionError::EmptyUserMessage`]. Feedback above the
+    /// ordinary user input bound returns [`SessionError::UserMessageTooLarge`].
+    /// Accepted feedback is retained as a [`Turn::User`] immediately after
+    /// the rejected proposal and does not consume an additional model turn.
     pub fn reject_with_feedback(
         &mut self,
         id: ProposalId,
         feedback: impl Into<String>,
     ) -> Result<(), SessionError> {
-        let feedback = feedback.into();
-        let feedback = feedback.trim();
-        if feedback.is_empty() {
-            return Err(SessionError::EmptyUserMessage);
-        }
-        if feedback.len() > MAX_MESSAGE_BYTES {
-            return Err(SessionError::UserMessageTooLarge);
-        }
-        self.reject_inner(id, Some(feedback.to_string()))
+        self.reject_inner(id, Some(feedback))
     }
 
     fn reject_inner(
         &mut self,
         id: ProposalId,
-        feedback: Option<String>,
+        feedback: Option<impl Into<String>>,
     ) -> Result<(), SessionError> {
-        self.check_not_cancelled()?;
         self.expect_pending_proposal(id, "reject a proposal")?;
-        {
-            let turn = self.pending_proposal_mut(id)?;
-            if let Turn::AssistantProposed { status, .. } = turn {
-                *status = ProposalStatus::Rejected;
+        let feedback = if let Some(feedback) = feedback {
+            let feedback = feedback.into();
+            let feedback = feedback.trim();
+            if feedback.is_empty() {
+                return Err(SessionError::EmptyUserMessage);
             }
-        }
-        // Even a status-only transition changes the rendered transcript size.
-        self.compact_transcript();
+            if feedback.len() > MAX_MESSAGE_BYTES {
+                return Err(SessionError::UserMessageTooLarge);
+            }
+            Some(feedback.to_string())
+        } else {
+            None
+        };
+        self.update_pending_proposal(id, |_, status| *status = ProposalStatus::Rejected)?;
         if let Some(feedback) = feedback {
             self.push_turn(Turn::User(feedback));
         }
@@ -1152,23 +1339,14 @@ impl AgentSession {
         id: ProposalId,
         edited_command: impl Into<String>,
     ) -> Result<String, SessionError> {
-        self.check_not_cancelled()?;
         self.expect_pending_proposal(id, "move a proposal to manual review")?;
         let edited_command = edited_command.into();
         validate_command(&edited_command).map_err(SessionError::Protocol)?;
-        let turn = self.pending_proposal_mut(id)?;
-        let Turn::AssistantProposed {
-            command, status, ..
-        } = turn
-        else {
-            unreachable!("proposal_mut only returns proposal turns")
-        };
-        *command = edited_command;
-        *status = ProposalStatus::ManualReview;
-        let command = command.clone();
-        // Both the edited command and manual-review verdict can grow the
-        // retained representation without appending a new turn.
-        self.compact_transcript();
+        let command = self.update_pending_proposal(id, |command, status| {
+            *command = edited_command;
+            *status = ProposalStatus::ManualReview;
+            command.clone()
+        })?;
         self.state = self.ready_or_limited();
         Ok(command)
     }
@@ -1289,46 +1467,63 @@ impl AgentSession {
     /// The transcript body itself is protocol-independent: past actions are
     /// always rendered as the canonical JSON shapes, which stay an unambiguous
     /// record of what was proposed and how the user ruled on it.
+    /// When the history exceeds the prompt budget, the newest retained user
+    /// instruction stays whole and the remaining space goes to recent complete
+    /// transcript entries. An omission marker identifies the shortened history.
     pub fn build_user_prompt_with(&self, protocol: AgentProtocol) -> String {
-        let mut entries: Vec<String> = self.transcript.iter().map(Turn::to_prompt).collect();
-        if self.transcript_truncated {
-            entries.insert(
-                0,
-                "[older Agent activity was omitted by the in-memory safety budget]".to_string(),
-            );
+        let stored_omission = self.transcript_truncated.then_some(STORED_HISTORY_OMITTED);
+        let closing = match protocol {
+            AgentProtocol::Text => TEXT_PROMPT_CLOSING,
+            AgentProtocol::NativeTools => NATIVE_PROMPT_CLOSING,
+        };
+        let framing_bytes =
+            closing.len() + stored_omission.map_or(0, |line| line.len() + PROMPT_SEPARATOR.len());
+        let total_bytes = self.transcript_bytes.prompt
+            + self.transcript.len() * PROMPT_SEPARATOR.len()
+            + framing_bytes;
+        let mut prompt = String::with_capacity(total_bytes.min(MAX_TRANSCRIPT_BYTES));
+        if let Some(line) = stored_omission {
+            append_prompt_entry(&mut prompt, line);
         }
-        entries.push(
-            match protocol {
-                AgentProtocol::Text => {
-                    "Reply with exactly one JSON object from the protocol; no markdown."
-                }
-                AgentProtocol::NativeTools => {
-                    "Continue by calling exactly one tool: run, say, or done."
-                }
-            }
-            .to_string(),
-        );
-        elide_middle(&entries.join("\n\n"), MAX_TRANSCRIPT_BYTES)
+
+        let recent = if total_bytes <= MAX_TRANSCRIPT_BYTES {
+            self.transcript.as_slice()
+        } else {
+            let turn_budget = MAX_TRANSCRIPT_BYTES
+                - framing_bytes
+                - PROMPT_HISTORY_OMITTED.len()
+                - PROMPT_SEPARATOR.len();
+            let (earlier_user, recent) = prompt_excerpt(&self.transcript, turn_budget);
+            append_prompt_turns(&mut prompt, earlier_user);
+            append_prompt_entry(&mut prompt, PROMPT_HISTORY_OMITTED);
+            recent
+        };
+        append_prompt_turns(&mut prompt, recent);
+        prompt.push_str(closing);
+        prompt
     }
 
-    /// Resolve the exact pending card the user is acting on. Matching status
-    /// as well as id is defense in depth for sessions restored from storage:
-    /// an old approved/rejected turn must never be mistaken for the visible
-    /// pending proposal even if persistence was corrupted.
-    fn pending_proposal_mut(&mut self, id: ProposalId) -> Result<&mut Turn, SessionError> {
-        self.transcript
-            .iter_mut()
-            .find(|turn| {
-                matches!(
-                    turn,
-                    Turn::AssistantProposed {
-                        id: candidate,
-                        status: ProposalStatus::Pending,
-                        ..
-                    } if *candidate == id
-                )
-            })
-            .ok_or(SessionError::ProposalNotFound(id))
+    fn update_pending_proposal<T>(
+        &mut self,
+        id: ProposalId,
+        update: impl FnOnce(&mut String, &mut ProposalStatus) -> T,
+    ) -> Result<T, SessionError> {
+        if !matches!(
+            self.transcript.last(),
+            Some(Turn::AssistantProposed { id: candidate, status: ProposalStatus::Pending, .. })
+                if *candidate == id
+        ) {
+            return Err(SessionError::ProposalNotFound(id));
+        }
+        Ok(self.update_last_turn(|turn| {
+            let Turn::AssistantProposed {
+                command, status, ..
+            } = turn
+            else {
+                unreachable!("the final turn is a pending proposal");
+            };
+            update(command, status)
+        }))
     }
 
     fn expect_pending_proposal(
@@ -1336,6 +1531,7 @@ impl AgentSession {
         id: ProposalId,
         operation: &'static str,
     ) -> Result<(), SessionError> {
+        self.check_not_cancelled()?;
         match self.state {
             AgentState::AwaitingApproval { proposal_id } if proposal_id == id => Ok(()),
             AgentState::AwaitingApproval { proposal_id } => Err(SessionError::StaleProposal {
@@ -1403,30 +1599,34 @@ impl AgentSession {
     }
 
     fn push_turn(&mut self, turn: Turn) {
+        self.transcript_bytes.add(&turn);
         self.transcript.push(turn);
         self.compact_transcript();
     }
 
+    fn update_last_turn<T>(&mut self, update: impl FnOnce(&mut Turn) -> T) -> T {
+        let turn = self.transcript.last_mut().expect("there is a turn to edit");
+        self.transcript_bytes.remove(turn);
+        let result = update(turn);
+        self.transcript_bytes.add(turn);
+        self.compact_transcript();
+        result
+    }
+
     fn compact_transcript(&mut self) {
-        while self.transcript.len() > 1
-            && (self.transcript.len() > MAX_STORED_TRANSCRIPT_ENTRIES
-                || stored_transcript_bytes(&self.transcript) > MAX_STORED_TRANSCRIPT_BYTES)
+        let mut first = 0;
+        while self.transcript.len() - first > 1
+            && (self.transcript.len() - first > MAX_STORED_TRANSCRIPT_ENTRIES
+                || self.transcript_bytes.prompt > MAX_STORED_TRANSCRIPT_BYTES)
         {
-            // An observation is meaningful only together with the approved
-            // proposal it reports on. Treat that adjacent pair as one oldest
-            // history unit: removing just the proposal would leave a live
-            // session able to snapshot an orphan observation that strict
-            // restoration must reject. Other turns remain independently
-            // trimmable so one large message does not evict extra context.
-            let remove_count = match self.transcript.as_slice() {
-                [Turn::AssistantProposed { id, .. }, Turn::Observation { proposal_id, .. }, ..]
-                    if id == proposal_id =>
-                {
-                    2
-                }
-                _ => 1,
-            };
-            self.transcript.drain(..remove_count);
+            let end = first + oldest_transcript_unit_len(&self.transcript[first..]);
+            for turn in &self.transcript[first..end] {
+                self.transcript_bytes.remove(turn);
+            }
+            first = end;
+        }
+        if first > 0 {
+            self.transcript.drain(..first);
             self.transcript_truncated = true;
         }
     }
@@ -1458,6 +1658,10 @@ impl AgentSession {
 impl AgentSession {
     /// Capture a serializable snapshot for cross-restart persistence.
     ///
+    /// If JSON encoding would exceed [`MAX_AGENT_SNAPSHOT_JSON_BYTES`], the
+    /// snapshot retains the latest restorable transcript suffix and sets its
+    /// truncation flag. The live transcript and session state are untouched.
+    ///
     /// Cancelled and empty sessions return `None`: there is nothing worth
     /// resuming and a cancelled token cannot be revived meaningfully.
     pub fn snapshot(&self) -> Option<AgentSessionSnapshot> {
@@ -1467,15 +1671,45 @@ impl AgentSession {
         {
             return None;
         }
-        Some(AgentSessionSnapshot {
+        let mut snapshot = AgentSessionSnapshot {
             version: AGENT_SNAPSHOT_VERSION,
-            transcript: self.transcript.clone(),
+            transcript: Vec::new(),
             transcript_truncated: self.transcript_truncated,
             state: self.state,
             turns_used: self.turns_used,
             max_turns: self.max_turns,
             next_proposal_id: self.next_proposal_id,
-        })
+        };
+
+        // The typed empty transcript accounts for the entire JSON envelope.
+        // The cached turn sizes exclude the commas between retained entries.
+        let limit = MAX_AGENT_SNAPSHOT_JSON_BYTES;
+        let header_bytes = crate::json::encoded_len(&snapshot, limit).ok()?;
+        let mut encoded_bytes =
+            header_bytes + self.transcript_bytes.json + (self.transcript.len() - 1);
+        let mut first = 0;
+        if encoded_bytes > limit {
+            // Writing `true` instead of `false` saves one byte. A snapshot
+            // can use that byte only if it actually drops some history.
+            encoded_bytes -= usize::from(!snapshot.transcript_truncated);
+            snapshot.transcript_truncated = true;
+            loop {
+                let retained = &self.transcript[first..];
+                let count = oldest_transcript_unit_len(retained);
+                if count >= retained.len() {
+                    return None;
+                }
+                for turn in &retained[..count] {
+                    encoded_bytes -= TranscriptBytes::encoded_turn_len(turn) + 1;
+                }
+                first += count;
+                if encoded_bytes <= limit {
+                    break;
+                }
+            }
+        }
+        snapshot.transcript = self.transcript[first..].to_vec();
+        Some(snapshot)
     }
 
     /// Rebuild a session from a snapshot taken by [`Self::snapshot`].
@@ -1485,7 +1719,10 @@ impl AgentSession {
     /// re-request the model / re-render the approval card), while
     /// `AwaitingObservation` becomes a `ProtocolError` note plus
     /// Ready/TurnLimitReached — the approved command's output is gone.
-    pub fn restore(snapshot: AgentSessionSnapshot) -> Result<Self, AgentSnapshotError> {
+    /// Older compacted snapshots can start with an observation whose approval
+    /// was trimmed. Restore can discard that unbound output and validate the
+    /// remaining history.
+    pub fn restore(mut snapshot: AgentSessionSnapshot) -> Result<Self, AgentSnapshotError> {
         if snapshot.version != AGENT_SNAPSHOT_VERSION {
             return Err(AgentSnapshotError::UnsupportedVersion(snapshot.version));
         }
@@ -1503,8 +1740,26 @@ impl AgentSession {
                 "cancelled sessions are not restorable",
             ));
         }
-        let facts =
-            validate_snapshot_transcript(&snapshot.transcript, snapshot.transcript_truncated)?;
+        // Older writers could remove a proposal separately from its output.
+        // Discard that unbound output without using it as execution evidence.
+        if let [Turn::Observation { proposal_id, .. }, suffix @ ..] = snapshot.transcript.as_slice()
+        {
+            if snapshot.transcript_truncated
+                && !suffix.is_empty()
+                && snapshot.transcript.len() <= MAX_STORED_TRANSCRIPT_ENTRIES
+                && (1..snapshot.next_proposal_id).contains(&proposal_id.get())
+                && suffix.iter().all(|turn| {
+                    !matches!(turn, Turn::AssistantProposed { id, .. } if id.get() <= proposal_id.get())
+                })
+            {
+                snapshot.transcript.remove(0);
+            }
+        }
+        let facts = validate_snapshot_transcript(
+            &snapshot.transcript,
+            snapshot.transcript_truncated,
+            snapshot.max_turns,
+        )?;
         validate_snapshot_lifecycle(&snapshot, &facts)?;
         let minimum_next_id =
             facts
@@ -1521,6 +1776,7 @@ impl AgentSession {
         }
         let mut session = Self {
             transcript: snapshot.transcript,
+            transcript_bytes: facts.transcript_bytes,
             transcript_truncated: snapshot.transcript_truncated,
             state: snapshot.state,
             turns_used: snapshot.turns_used,
@@ -1547,12 +1803,13 @@ impl AgentSession {
 
 #[derive(Debug, Default)]
 struct SnapshotTranscriptFacts {
+    transcript_bytes: TranscriptBytes,
     highest_proposal_id: u64,
     pending_proposal: Option<(ProposalId, usize)>,
     proposal_statuses: HashMap<ProposalId, (ProposalStatus, usize)>,
     observed_proposals: HashSet<ProposalId>,
     model_actions: u32,
-    protocol_errors: u32,
+    model_attempt_diagnostics: u32,
 }
 
 /// Validate every invariant that public session transitions establish before
@@ -1562,6 +1819,7 @@ struct SnapshotTranscriptFacts {
 fn validate_snapshot_transcript(
     transcript: &[Turn],
     transcript_truncated: bool,
+    max_turns: u32,
 ) -> Result<SnapshotTranscriptFacts, AgentSnapshotError> {
     if transcript.len() > MAX_STORED_TRANSCRIPT_ENTRIES {
         return Err(AgentSnapshotError::Invalid(
@@ -1576,24 +1834,42 @@ fn validate_snapshot_transcript(
 
     let mut facts = SnapshotTranscriptFacts::default();
     for (index, turn) in transcript.iter().enumerate() {
+        // Visible model actions prove a lower bound even when older turns were compacted.
+        // Model diagnostics alone cannot distinguish transport errors from charged replies.
+        let model_budget_exhausted = facts.model_actions >= max_turns;
         match turn {
             Turn::User(message) => {
                 validate_snapshot_text(message, MAX_MESSAGE_BYTES, true, "invalid user turn")?;
-                if index > 0
-                    && !matches!(
-                        transcript.get(index - 1),
-                        Some(
-                            Turn::AssistantSay(_)
-                                | Turn::ProtocolError(_)
-                                | Turn::AssistantProposed {
-                                    status: ProposalStatus::Rejected | ProposalStatus::ManualReview,
-                                    ..
-                                }
-                        )
+                let preceding = &transcript[..index];
+                let previous_turn = preceding.last();
+                if !matches!(
+                    previous_turn,
+                    None | Some(
+                        Turn::AssistantSay(_)
+                            | Turn::ProtocolError(_)
+                            | Turn::AssistantProposed {
+                                status: ProposalStatus::Rejected | ProposalStatus::ManualReview,
+                                ..
+                            }
                     )
+                ) || ends_with_reported_execution_failure(preceding)
                 {
                     return Err(AgentSnapshotError::Invalid(
                         "user turn does not follow a user-controlled boundary",
+                    ));
+                }
+                // Rejection feedback is part of review and does not start a model turn at the cap.
+                if model_budget_exhausted
+                    && !matches!(
+                        previous_turn,
+                        Some(Turn::AssistantProposed {
+                            status: ProposalStatus::Rejected,
+                            ..
+                        })
+                    )
+                {
+                    return Err(AgentSnapshotError::Invalid(
+                        "user turn follows an exhausted model-turn budget",
                     ));
                 }
             }
@@ -1687,12 +1963,24 @@ fn validate_snapshot_transcript(
                     false,
                     "protocol error exceeds its safety bound",
                 )?;
-                validate_snapshot_protocol_error_boundary(transcript, index, transcript_truncated)?;
-                facts.protocol_errors = facts.protocol_errors.saturating_add(1);
+                let model_attempt = validate_snapshot_protocol_error_boundary(
+                    transcript,
+                    index,
+                    transcript_truncated,
+                )?;
+                if model_attempt && model_budget_exhausted {
+                    return Err(AgentSnapshotError::Invalid(
+                        "model diagnostic follows an exhausted model-turn budget",
+                    ));
+                }
+                facts.model_attempt_diagnostics = facts
+                    .model_attempt_diagnostics
+                    .saturating_add(u32::from(model_attempt));
             }
         }
+        facts.transcript_bytes.add(turn);
     }
-    if stored_transcript_bytes(transcript) > MAX_STORED_TRANSCRIPT_BYTES {
+    if facts.transcript_bytes.prompt > MAX_STORED_TRANSCRIPT_BYTES {
         return Err(AgentSnapshotError::Invalid(
             "transcript exceeds its byte limit",
         ));
@@ -1752,40 +2040,36 @@ fn validate_snapshot_model_action_boundary(
 /// command result is outstanding. Preserve that provenance on restoration so
 /// an arbitrary persisted diagnostic cannot manufacture a retry/user-input
 /// boundary. Compaction may retain a diagnostic as the first visible turn.
+/// A validated diagnostic can count toward the model-turn upper bound only
+/// when it could record a model attempt.
 fn validate_snapshot_protocol_error_boundary(
     transcript: &[Turn],
     error_index: usize,
     transcript_truncated: bool,
-) -> Result<(), AgentSnapshotError> {
-    if error_index == 0 {
-        return if transcript_truncated {
-            Ok(())
-        } else {
-            Err(AgentSnapshotError::Invalid(
-                "protocol error has no outstanding operation",
-            ))
-        };
-    }
+) -> Result<bool, AgentSnapshotError> {
+    let preceding = error_index
+        .checked_sub(1)
+        .and_then(|index| transcript.get(index));
     let current = transcript.get(error_index);
-    let valid = match transcript.get(error_index - 1) {
-        Some(Turn::User(_) | Turn::Observation { .. } | Turn::ProtocolError(_)) => true,
-        Some(Turn::AssistantProposed {
-            status: ProposalStatus::Rejected,
-            ..
-        }) => true,
+    match preceding {
+        None if transcript_truncated => Ok(true),
+        Some(
+            Turn::User(_)
+            | Turn::Observation { .. }
+            | Turn::ProtocolError(_)
+            | Turn::AssistantProposed {
+                status: ProposalStatus::Rejected,
+                ..
+            },
+        ) => Ok(true),
         Some(Turn::AssistantProposed {
             id,
             status: ProposalStatus::Approved,
             ..
-        }) => is_documented_execution_result(current, *id),
-        _ => false,
-    };
-    if valid {
-        Ok(())
-    } else {
-        Err(AgentSnapshotError::Invalid(
+        }) if is_documented_execution_result(current, *id) => Ok(false),
+        _ => Err(AgentSnapshotError::Invalid(
             "protocol error has no outstanding operation",
-        ))
+        )),
     }
 }
 
@@ -1804,7 +2088,10 @@ fn validate_snapshot_lifecycle(
 ) -> Result<(), AgentSnapshotError> {
     if snapshot.turns_used < facts.model_actions
         || (!snapshot.transcript_truncated
-            && snapshot.turns_used > facts.model_actions.saturating_add(facts.protocol_errors))
+            && snapshot.turns_used
+                > facts
+                    .model_actions
+                    .saturating_add(facts.model_attempt_diagnostics))
     {
         return Err(AgentSnapshotError::Invalid(
             "turn counter is inconsistent with the transcript",
@@ -1851,6 +2138,7 @@ fn validate_snapshot_lifecycle(
     let final_state_is_valid = match snapshot.state {
         AgentState::Ready => {
             snapshot.turns_used < snapshot.max_turns
+                && !ends_with_reported_execution_failure(&snapshot.transcript)
                 && matches!(
                     final_turn,
                     Turn::AssistantSay(_)
@@ -1929,9 +2217,26 @@ fn validate_snapshot_lifecycle(
     Ok(())
 }
 
-fn is_documented_execution_result(turn: Option<&Turn>, proposal_id: ProposalId) -> bool {
+fn execution_diagnostic_proposal_id(message: &str) -> Option<ProposalId> {
+    let message = message
+        .strip_prefix(COMMAND_EXECUTION_DIAGNOSTIC_PREFIX)
+        .or_else(|| message.strip_prefix(LEGACY_EXECUTION_DIAGNOSTIC_PREFIX))?;
+    let (id, _) = message.split_once([' ', '\''])?;
+    id.parse().ok().map(ProposalId)
+}
+
+#[derive(PartialEq, Eq)]
+enum ExecutionDiagnostic {
+    Interrupted,
+    Failure,
+}
+
+fn execution_diagnostic(
+    turn: Option<&Turn>,
+    proposal_id: ProposalId,
+) -> Option<ExecutionDiagnostic> {
     let Some(Turn::ProtocolError(message)) = turn else {
-        return false;
+        return None;
     };
     let proposal_id = proposal_id.get();
 
@@ -1939,7 +2244,7 @@ fn is_documented_execution_result(turn: Option<&Turn>, proposal_id: ProposalId) 
     // for compatibility; new sessions emit the proposal-bound diagnostic form.
     if message
         == &format!(
-            "the application exited before proposal #{proposal_id}'s output was observed; its \
+            "{LEGACY_EXECUTION_DIAGNOSTIC_PREFIX}{proposal_id}'s output was observed; its \
              result is unknown"
         )
         || message
@@ -1949,7 +2254,7 @@ fn is_documented_execution_result(turn: Option<&Turn>, proposal_id: ProposalId) 
                  available"
             )
     {
-        return true;
+        return Some(ExecutionDiagnostic::Interrupted);
     }
 
     ["failed to start", "timed out", "was cancelled"]
@@ -1967,6 +2272,19 @@ fn is_documented_execution_result(turn: Option<&Turn>, proposal_id: ProposalId) 
                 !detail.trim().is_empty() && detail.len() <= MAX_OBSERVATION_BYTES
             })
         })
+        .then_some(ExecutionDiagnostic::Failure)
+}
+
+fn is_documented_execution_result(turn: Option<&Turn>, proposal_id: ProposalId) -> bool {
+    execution_diagnostic(turn, proposal_id).is_some()
+}
+
+fn ends_with_reported_execution_failure(transcript: &[Turn]) -> bool {
+    matches!(
+        transcript,
+        [.., Turn::AssistantProposed { id, status: ProposalStatus::Approved, .. }, diagnostic]
+            if execution_diagnostic(Some(diagnostic), *id) == Some(ExecutionDiagnostic::Failure)
+    )
 }
 
 fn validate_snapshot_text(
@@ -1983,8 +2301,8 @@ fn validate_snapshot_text(
 
 const AGENT_SNAPSHOT_VERSION: u32 = 1;
 
-/// Byte cap for one encoded snapshot; larger inputs are refused rather than
-/// truncated so a corrupt or hostile file cannot balloon memory.
+/// Byte cap for one encoded snapshot. [`AgentSession::snapshot`] may trim old
+/// history when capturing a live session. Oversized encoded input is rejected.
 pub const MAX_AGENT_SNAPSHOT_JSON_BYTES: usize = 256 * 1024;
 
 /// Serializable capture of an [`AgentSession`] for cross-restart persistence.
@@ -2037,7 +2355,8 @@ impl AgentSessionSnapshot {
         self.max_turns
     }
 
-    /// Next proposal identifier recorded by the snapshot.
+    /// Next proposal identifier recorded by the snapshot. `u64::MAX - 1`
+    /// marks an exhausted identifier counter and cannot be issued as a proposal.
     pub fn next_proposal_id(&self) -> u64 {
         self.next_proposal_id
     }
@@ -2539,6 +2858,128 @@ impl Drop for AgentSession {
     }
 }
 
+#[derive(Debug, Default)]
+struct TranscriptBytes {
+    prompt: usize,
+    json: usize,
+}
+
+impl TranscriptBytes {
+    fn encoded_turn_len(turn: &Turn) -> usize {
+        crate::json::encoded_len(turn, usize::MAX).expect("transcript turns serialize to JSON")
+    }
+
+    fn add(&mut self, turn: &Turn) {
+        self.prompt += turn.prompt_len();
+        self.json += Self::encoded_turn_len(turn);
+    }
+
+    fn remove(&mut self, turn: &Turn) {
+        self.prompt -= turn.prompt_len();
+        self.json -= Self::encoded_turn_len(turn);
+    }
+}
+
+fn append_prompt_entry(prompt: &mut String, entry: &str) {
+    prompt.push_str(entry);
+    prompt.push_str(PROMPT_SEPARATOR);
+}
+
+fn append_prompt_turns(prompt: &mut String, turns: &[Turn]) {
+    for turn in turns {
+        turn.append_prompt(prompt);
+        prompt.push_str(PROMPT_SEPARATOR);
+    }
+}
+
+pub(crate) fn is_bounded_session_prompt(prompt: &str) -> bool {
+    prompt.len() <= MAX_TRANSCRIPT_BYTES
+        && [TEXT_PROMPT_CLOSING, NATIVE_PROMPT_CLOSING]
+            .into_iter()
+            .any(|closing| {
+                prompt
+                    .strip_suffix(closing)
+                    .is_some_and(|body| body.is_empty() || body.ends_with(PROMPT_SEPARATOR))
+            })
+}
+
+fn prompt_excerpt(transcript: &[Turn], mut budget: usize) -> (&[Turn], &[Turn]) {
+    fn entry_bytes(turns: &[Turn]) -> usize {
+        turns
+            .iter()
+            .map(|turn| turn.prompt_len() + PROMPT_SEPARATOR.len())
+            .sum()
+    }
+
+    // A single User turn is bounded to 16 KiB before transcript framing. If
+    // this user entry is rejection feedback, reserve its proposal as well
+    // when there is room for the pair.
+    let reserved = transcript
+        .iter()
+        .rposition(|turn| matches!(turn, Turn::User(_)))
+        .map(|index| {
+            let end = index + 1;
+            let start = prompt_unit_start(&transcript[..end]);
+            let bytes = entry_bytes(&transcript[start..end]);
+            let (start, bytes) = if bytes <= budget {
+                (start, bytes)
+            } else {
+                (index, entry_bytes(&transcript[index..end]))
+            };
+            budget -= bytes;
+            start..end
+        });
+
+    let mut first = transcript.len();
+    while first > 0 {
+        if let Some(reserved) = reserved.as_ref().filter(|range| range.end == first) {
+            first = reserved.start;
+            continue;
+        }
+        let start = prompt_unit_start(&transcript[..first]);
+        let required = entry_bytes(&transcript[start..first]);
+        if required > budget {
+            break;
+        }
+        budget -= required;
+        first = start;
+    }
+    let earlier_user = reserved
+        .filter(|range| range.end <= first)
+        .map_or(&[][..], |range| &transcript[range]);
+    (earlier_user, &transcript[first..])
+}
+
+fn prompt_unit_start(prefix: &[Turn]) -> usize {
+    let last = prefix.len() - 1;
+    let [.., preceding, current] = prefix else {
+        return last;
+    };
+    last - usize::from(is_bound_transcript_pair(preceding, current))
+}
+
+fn oldest_transcript_unit_len(transcript: &[Turn]) -> usize {
+    match transcript {
+        [proposal, following, ..] if is_bound_transcript_pair(proposal, following) => 2,
+        _ => 1,
+    }
+}
+
+fn is_bound_transcript_pair(proposal: &Turn, following: &Turn) -> bool {
+    let Turn::AssistantProposed { id, status, .. } = proposal else {
+        return false;
+    };
+    match status {
+        ProposalStatus::Rejected => matches!(following, Turn::User(_)),
+        ProposalStatus::Approved => match following {
+            Turn::Observation { proposal_id, .. } => proposal_id == id,
+            _ => is_documented_execution_result(Some(following), *id),
+        },
+        ProposalStatus::Pending | ProposalStatus::ManualReview => false,
+    }
+}
+
+#[cfg(test)]
 fn stored_transcript_bytes(transcript: &[Turn]) -> usize {
     transcript.iter().fold(0_usize, |total, turn| {
         total.saturating_add(turn.to_prompt().len())
@@ -3102,6 +3543,120 @@ mod tests {
     }
 
     #[test]
+    fn execution_diagnostics_cannot_account_for_a_model_turn() {
+        let mut session = AgentSession::new(2);
+        session.submit_user("inspect").unwrap();
+        let id = accept_run_proposal(&mut session, "true");
+        let _approved = session.approve(id).unwrap();
+        let interrupted = AgentSession::restore(session.snapshot().unwrap()).unwrap();
+        session
+            .observe_execution_failure(id, CommandExecutionFailure::FailedToStart, "not found")
+            .unwrap();
+
+        for session in [session, interrupted] {
+            let mut snapshot = session.snapshot().unwrap();
+            assert_eq!(snapshot.turns_used, 1);
+            assert!(AgentSession::restore(snapshot.clone()).is_ok());
+
+            snapshot.turns_used = 2;
+            snapshot.state = AgentState::TurnLimitReached;
+            assert!(matches!(
+                AgentSession::restore(snapshot),
+                Err(AgentSnapshotError::Invalid(reason))
+                    if reason.contains("turn counter")
+            ));
+        }
+    }
+
+    #[test]
+    fn restore_rejects_ready_immediately_after_a_reported_execution_failure() {
+        let mut session = AgentSession::new(2);
+        session.submit_user("inspect").unwrap();
+        let id = accept_run_proposal(&mut session, "true");
+        let _approved = session.approve(id).unwrap();
+        let interrupted = AgentSession::restore(session.snapshot().unwrap()).unwrap();
+        assert_eq!(interrupted.state(), AgentState::Ready);
+        assert_snapshot_roundtrips(&interrupted);
+        let mut legacy = interrupted.snapshot().unwrap();
+        *legacy.transcript.last_mut().unwrap() = Turn::ProtocolError(format!(
+            "{LEGACY_EXECUTION_DIAGNOSTIC_PREFIX}{}'s output was observed; its result is unknown",
+            id.get(),
+        ));
+        assert_eq!(
+            AgentSession::restore(legacy).unwrap().state(),
+            AgentState::Ready
+        );
+
+        session
+            .observe_execution_failure(id, CommandExecutionFailure::TimedOut, "partial output")
+            .unwrap();
+        assert_snapshot_roundtrips(&session);
+        let mut snapshot = session.snapshot().unwrap();
+        snapshot.state = AgentState::Ready;
+        assert!(matches!(
+            AgentSession::restore(snapshot),
+            Err(AgentSnapshotError::Invalid(reason))
+                if reason.contains("final transcript turn")
+        ));
+
+        session.model_failed("provider unavailable").unwrap();
+        assert_eq!(session.state(), AgentState::Ready);
+        assert_snapshot_roundtrips(&session);
+    }
+
+    #[test]
+    fn restore_requires_a_model_attempt_before_user_input_after_execution_failure() {
+        let mut session = AgentSession::new(4);
+        session.submit_user("inspect").unwrap();
+        let id = accept_run_proposal(&mut session, "pwd");
+        let _approved = session.approve(id).unwrap();
+
+        let mut interrupted = AgentSession::restore(session.snapshot().unwrap()).unwrap();
+        interrupted.submit_user("wait before continuing").unwrap();
+        assert_snapshot_roundtrips(&interrupted);
+
+        session
+            .observe_execution_failure(id, CommandExecutionFailure::TimedOut, "partial output")
+            .unwrap();
+        assert!(matches!(
+            session.submit_user("wait before continuing"),
+            Err(SessionError::InvalidTransition {
+                state: AgentState::AwaitingModel,
+                ..
+            })
+        ));
+        let mut snapshot = session.snapshot().unwrap();
+        snapshot
+            .transcript
+            .push(Turn::User("wait before continuing".into()));
+        let mut interior = snapshot.clone();
+        interior.transcript.push(Turn::AssistantSay("ready".into()));
+        interior.turns_used += 1;
+        interior.state = AgentState::Ready;
+        for impossible in [snapshot, interior] {
+            let decoded = AgentSessionSnapshot::from_json(&impossible.to_json().unwrap()).unwrap();
+            assert!(matches!(
+                AgentSession::restore(decoded),
+                Err(AgentSnapshotError::Invalid(reason))
+                    if reason.contains("user-controlled boundary")
+            ));
+        }
+
+        let Some(Turn::ProtocolError(diagnostic)) = session.transcript().last() else {
+            panic!("expected command execution diagnostic");
+        };
+        // A provider failure can report the same text as an execution failure.
+        // Only adjacency to its approved proposal gives it execution provenance.
+        session.model_failed(diagnostic.clone()).unwrap();
+        session.submit_user("wait before continuing").unwrap();
+        assert_snapshot_roundtrips(&session);
+        let mut compacted = session.snapshot().unwrap();
+        compacted.transcript.drain(..compacted.transcript.len() - 2);
+        compacted.transcript_truncated = true;
+        assert!(AgentSession::restore(compacted).is_ok());
+    }
+
+    #[test]
     fn restore_rejects_assistant_thoughts_detached_from_their_model_action() {
         let fixtures = [
             vec![
@@ -3291,6 +3846,111 @@ mod tests {
     }
 
     #[test]
+    fn entry_compaction_drops_feedback_with_its_rejected_proposal() {
+        let mut session = AgentSession::new(MAX_SESSION_TURNS);
+        session.submit_user("inspect the repository").unwrap();
+        for index in 0..MAX_STORED_TRANSCRIPT_ENTRIES / 2 {
+            let id = accept_run_proposal(&mut session, "pwd");
+            session
+                .reject_with_feedback(id, format!("correction {index}"))
+                .unwrap();
+        }
+        let pending = accept_run_proposal(&mut session, "git status");
+        assert!(session.transcript_truncated());
+        assert!(matches!(
+            session.transcript().first(),
+            Some(Turn::AssistantProposed { id, status: ProposalStatus::Rejected, .. })
+                if id.get() == 2
+        ));
+        assert_eq!(session.pending_proposal().unwrap().id, pending);
+        assert_snapshot_roundtrips(&session);
+    }
+
+    #[test]
+    fn restore_discards_an_orphaned_observation_from_legacy_prefix_compaction() {
+        let mut session = AgentSession::new(MAX_SESSION_TURNS);
+        session.submit_user("inspect directories").unwrap();
+        for _ in 0..MAX_STORED_TRANSCRIPT_ENTRIES / 2 {
+            let id = accept_run_proposal(&mut session, "pwd");
+            let _approved = session.approve(id).unwrap();
+            session.observe(id, 0, "sample").unwrap();
+        }
+        // Version-1 snapshots originally trimmed one oldest entry at a time.
+        // Adding the next proposal used to trim only this observation's card.
+        let observation = session.transcript()[1].clone();
+        assert!(matches!(observation, Turn::Observation { .. }));
+        let pending = accept_run_proposal(&mut session, "pwd");
+        let safe_suffix = session.transcript().to_vec();
+        let mut old = session.snapshot().unwrap();
+        old.transcript.insert(0, observation);
+        assert_eq!(old.transcript().len(), MAX_STORED_TRANSCRIPT_ENTRIES);
+        assert!(old.transcript_truncated());
+        let encoded = old.to_json().unwrap();
+        let mut restored =
+            AgentSession::restore(AgentSessionSnapshot::from_json(&encoded).unwrap()).unwrap();
+
+        assert_eq!(restored.transcript(), safe_suffix);
+        assert!(restored.transcript_truncated());
+        assert_eq!(restored.pending_proposal().unwrap().id, pending);
+        assert_eq!(restored.turns_used(), session.turns_used());
+        assert_eq!(
+            restored.approve(ProposalId(1)),
+            Err(SessionError::StaleProposal {
+                expected: pending,
+                received: ProposalId(1),
+            })
+        );
+        assert_eq!(restored.approve(pending).unwrap().command, "pwd");
+        assert_snapshot_roundtrips(&restored);
+    }
+
+    #[test]
+    fn restore_still_rejects_other_unbound_observations() {
+        let orphan = |id| Turn::Observation {
+            proposal_id: ProposalId(id),
+            exit_code: 0,
+            output_sample: "unbound".into(),
+        };
+        let pending = Turn::AssistantProposed {
+            id: ProposalId(2),
+            command: "pwd".into(),
+            status: ProposalStatus::Pending,
+        };
+        for (transcript, truncated, next_id) in [
+            (vec![orphan(1), pending.clone()], false, 3),
+            (vec![orphan(0), pending.clone()], true, 3),
+            (vec![orphan(2), pending.clone()], true, 3),
+            (vec![orphan(1), pending.clone()], true, 1),
+            (vec![orphan(1), orphan(1), pending.clone()], true, 3),
+            (
+                vec![Turn::User("inspect".into()), orphan(1), pending],
+                true,
+                3,
+            ),
+        ] {
+            let mut snapshot = persisted_snapshot(
+                transcript,
+                AgentState::AwaitingApproval {
+                    proposal_id: ProposalId(2),
+                },
+                next_id,
+            );
+            snapshot.transcript_truncated = truncated;
+            assert!(matches!(
+                AgentSession::restore(snapshot),
+                Err(AgentSnapshotError::Invalid(_))
+            ));
+        }
+        let mut lone_observation =
+            persisted_snapshot(vec![orphan(1)], AgentState::AwaitingModel, 2);
+        lone_observation.transcript_truncated = true;
+        assert!(matches!(
+            AgentSession::restore(lone_observation),
+            Err(AgentSnapshotError::Invalid(_))
+        ));
+    }
+
+    #[test]
     fn byte_compaction_keeps_public_session_snapshots_restorable() {
         let mut session = AgentSession::new(MAX_SESSION_TURNS);
         session.submit_user("run large commands").unwrap();
@@ -3357,27 +4017,20 @@ mod tests {
     #[test]
     fn approval_lookup_requires_the_pending_status_as_well_as_the_id() {
         let id = ProposalId(3);
-        let mut session = AgentSession {
-            transcript: vec![
-                Turn::AssistantProposed {
-                    id,
-                    command: "rm -rf important-data".into(),
-                    status: ProposalStatus::Approved,
-                },
-                Turn::AssistantProposed {
-                    id,
-                    command: "printf reviewed".into(),
-                    status: ProposalStatus::Pending,
-                },
-            ],
-            transcript_truncated: false,
-            state: AgentState::AwaitingApproval { proposal_id: id },
-            turns_used: 1,
-            max_turns: 10,
-            next_proposal_id: 4,
-            cancelled: CancellationToken(Arc::new(AtomicBool::new(false))),
-            model_request: None,
-        };
+        let mut session = AgentSession::new(10);
+        session.push_turn(Turn::AssistantProposed {
+            id,
+            command: "rm -rf important-data".into(),
+            status: ProposalStatus::Approved,
+        });
+        session.push_turn(Turn::AssistantProposed {
+            id,
+            command: "printf reviewed".into(),
+            status: ProposalStatus::Pending,
+        });
+        session.state = AgentState::AwaitingApproval { proposal_id: id };
+        session.turns_used = 1;
+        session.next_proposal_id = 4;
 
         let approved = session.approve(id).unwrap();
         assert_eq!(approved.command, "printf reviewed");
@@ -3461,13 +4114,143 @@ mod tests {
     }
 
     fn assert_snapshot_roundtrips(session: &AgentSession) {
+        assert_transcript_byte_accounting(session);
         let encoded = session
             .snapshot()
             .expect("live session has a snapshot")
             .to_json()
             .expect("encode live snapshot");
         let decoded = AgentSessionSnapshot::from_json(&encoded).expect("decode live snapshot");
-        AgentSession::restore(decoded).expect("a live session's snapshot must remain restorable");
+        let restored = AgentSession::restore(decoded)
+            .expect("a live session's snapshot must remain restorable");
+        assert_transcript_byte_accounting(&restored);
+    }
+
+    fn assert_transcript_byte_accounting(session: &AgentSession) {
+        let transcript = session.transcript();
+        assert_eq!(
+            session.transcript_bytes.prompt,
+            stored_transcript_bytes(transcript)
+        );
+        let brackets_and_commas = 2 + transcript.len().saturating_sub(1);
+        assert_eq!(
+            session.transcript_bytes.json + brackets_and_commas,
+            serde_json::to_vec(transcript).unwrap().len()
+        );
+    }
+
+    fn add_escape_heavy_snapshot_turns(session: &mut AgentSession, padding: usize) {
+        let escape_heavy = "\u{1}".repeat(14_000);
+        for _ in 0..3 {
+            session.submit_user(escape_heavy.clone()).unwrap();
+            session
+                .accept_model_reply(r#"{"action":"say","message":"继续"}"#)
+                .unwrap();
+        }
+        session.submit_user("x".repeat(padding)).unwrap();
+    }
+
+    #[test]
+    fn snapshot_compaction_respects_the_exact_encoded_envelope_limit() {
+        let mut short = AgentSession::new(8);
+        add_escape_heavy_snapshot_turns(&mut short, 1);
+        let short_len = short.snapshot().unwrap().to_json().unwrap().len();
+        let padding_at_limit = MAX_AGENT_SNAPSHOT_JSON_BYTES - short_len + 1;
+        let mut at_limit = AgentSession::new(8);
+        add_escape_heavy_snapshot_turns(&mut at_limit, padding_at_limit);
+        let snapshot = at_limit.snapshot().unwrap();
+        let encoded = snapshot.to_json().unwrap();
+        assert_eq!(encoded.len(), MAX_AGENT_SNAPSHOT_JSON_BYTES);
+        assert_eq!(encoded, serde_json::to_string(&snapshot).unwrap());
+        assert_eq!(snapshot.transcript(), at_limit.transcript());
+        assert!(!snapshot.transcript_truncated());
+        assert!(matches!(
+            AgentSessionSnapshot::from_json(&(encoded + " ")),
+            Err(AgentSnapshotError::TooLarge { .. })
+        ));
+
+        // The single extra byte also exercises the length difference between
+        // `false` and `true` in the truncation field of the JSON envelope.
+        let mut over_limit = AgentSession::new(8);
+        add_escape_heavy_snapshot_turns(&mut over_limit, padding_at_limit + 1);
+        let snapshot = over_limit.snapshot().unwrap();
+        assert!(!over_limit.transcript_truncated());
+        assert!(snapshot.transcript_truncated());
+        assert_eq!(snapshot.transcript(), &over_limit.transcript()[1..]);
+        assert_snapshot_roundtrips(&over_limit);
+    }
+
+    #[test]
+    fn snapshot_compaction_drops_execution_results_if_the_approval_does_not_fit() {
+        fn history_with_result(padding: usize, outcome: CommandExecutionOutcome) -> AgentSession {
+            let mut session = AgentSession::new(8);
+            session.submit_user("show the working directory").unwrap();
+            let proposal_id = accept_run_proposal(&mut session, "pwd");
+            let _ = session.approve(proposal_id).unwrap();
+            session.observe_execution(proposal_id, outcome).unwrap();
+            session
+                .accept_model_reply(r#"{"action":"say","message":"Found it."}"#)
+                .unwrap();
+            add_escape_heavy_snapshot_turns(&mut session, padding);
+            session
+        }
+
+        for outcome in [
+            CommandExecutionOutcome::exited(0, "/workspace"),
+            CommandExecutionOutcome::failed(CommandExecutionFailure::TimedOut, "deadline"),
+        ] {
+            // Fit the result as the first turn of a suffix, with no space
+            // left for its approved proposal.
+            let mut orphan = history_with_result(1, outcome.clone()).snapshot().unwrap();
+            orphan.transcript.drain(..2);
+            orphan.transcript_truncated = true;
+            assert!(
+                is_documented_execution_result(orphan.transcript.first(), ProposalId(1))
+                    || matches!(orphan.transcript[0], Turn::Observation { .. })
+            );
+            let padding = MAX_AGENT_SNAPSHOT_JSON_BYTES - orphan.to_json().unwrap().len() + 1;
+            let live = history_with_result(padding, outcome);
+            let snapshot = live.snapshot().unwrap();
+            assert!(snapshot.transcript_truncated());
+            assert_eq!(snapshot.transcript().len(), live.transcript().len() - 3);
+            assert!(snapshot.transcript() == &live.transcript()[3..]);
+            assert_snapshot_roundtrips(&live);
+        }
+    }
+
+    #[test]
+    fn snapshot_compaction_drops_feedback_if_the_rejected_proposal_does_not_fit() {
+        fn history_with_rejection(padding: usize) -> AgentSession {
+            let mut session = AgentSession::new(8);
+            session.submit_user("inspect the repository").unwrap();
+            let id = accept_run_proposal(&mut session, "pwd");
+            session
+                .reject_with_feedback(id, "inspect files instead")
+                .unwrap();
+            session
+                .accept_model_reply(r#"{"action":"say","message":"Found it."}"#)
+                .unwrap();
+            add_escape_heavy_snapshot_turns(&mut session, padding);
+            session
+        }
+
+        let mut orphan = history_with_rejection(1).snapshot().unwrap();
+        orphan.transcript.drain(..2);
+        orphan.transcript_truncated = true;
+        assert!(
+            matches!(orphan.transcript.first(), Some(Turn::User(feedback))
+            if feedback == "inspect files instead")
+        );
+        let padding = MAX_AGENT_SNAPSHOT_JSON_BYTES - orphan.to_json().unwrap().len() + 1;
+        // Older version-1 snapshots could still begin with this feedback.
+        let legacy = AgentSession::restore(orphan).unwrap();
+        assert_eq!(legacy.state(), AgentState::AwaitingModel);
+        let live = history_with_rejection(padding);
+        let snapshot = live.snapshot().unwrap();
+        assert!(!live.transcript_truncated());
+        assert!(snapshot.transcript_truncated());
+        assert!(snapshot.transcript() == &live.transcript()[3..]);
+        assert_snapshot_roundtrips(&live);
     }
 
     fn protocol_error_padding_with_prompt_bytes(mut bytes: usize) -> Vec<Turn> {
@@ -3582,6 +4365,58 @@ mod tests {
             &serde_json::json!({"action": "run", "command": "printf '编译🙂'"}).to_string()
         )
         .is_ok());
+    }
+
+    #[test]
+    fn model_commands_validate_original_bytes_before_normalizing_spaces() {
+        for (command, expected) in [
+            (
+                " \npwd".to_string(),
+                Err(ParseError::InvalidCommand(
+                    "must be exactly one visible line".into(),
+                )),
+            ),
+            (
+                "pwd\t".to_string(),
+                Err(ParseError::InvalidCommand(
+                    "contains a control character".into(),
+                )),
+            ),
+            (
+                "\u{2028}pwd".to_string(),
+                Err(ParseError::InvalidCommand(
+                    "contains an invisible or bidirectional formatting character".into(),
+                )),
+            ),
+            (
+                format!("{}pwd ", " ".repeat(MAX_COMMAND_BYTES - 3)),
+                Err(ParseError::FieldTooLarge("command")),
+            ),
+            (
+                format!("{}pwd", " ".repeat(MAX_COMMAND_BYTES - 3)),
+                Ok(ParsedAction::Run {
+                    thought: None,
+                    command: "pwd".into(),
+                }),
+            ),
+            (
+                "  pwd  ".to_string(),
+                Ok(ParsedAction::Run {
+                    thought: None,
+                    command: "pwd".into(),
+                }),
+            ),
+            (" \t\n ".to_string(), Err(ParseError::EmptyField("command"))),
+            (
+                " ".repeat(MAX_COMMAND_BYTES + 1),
+                Err(ParseError::EmptyField("command")),
+            ),
+        ] {
+            let action = serde_json::json!({"action": "run", "command": command});
+            let arguments = serde_json::json!({"command": command});
+            assert_eq!(parse_action(&action.to_string()), expected);
+            assert_eq!(parse_tool_action("run", &arguments.to_string()), expected);
+        }
     }
 
     #[test]
@@ -4046,7 +4881,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_rejection_feedback_is_checked_before_proposal_identity() {
+    fn stale_rejection_feedback_is_rejected_before_payload_validation() {
         let mut session = AgentSession::new(3);
         session.submit_user("inspect").unwrap();
         let id = accept_run_proposal(&mut session, "pwd");
@@ -4054,7 +4889,10 @@ mod tests {
 
         assert_eq!(
             session.reject_with_feedback(stale, ""),
-            Err(SessionError::EmptyUserMessage)
+            Err(SessionError::StaleProposal {
+                expected: id,
+                received: stale,
+            })
         );
         assert_eq!(
             session.pending_proposal(),
@@ -4354,6 +5192,88 @@ mod tests {
             .build_user_prompt()
             .contains("no normal exit status was available"));
         assert_snapshot_roundtrips(&session);
+    }
+
+    #[test]
+    fn restore_rejects_post_limit_model_failure_after_observation() {
+        for max_turns in [1, 2] {
+            let mut session = AgentSession::new(max_turns);
+            session.submit_user("inspect").unwrap();
+            let id = accept_run_proposal(&mut session, "pwd");
+            let _approved = session.approve(id).unwrap();
+            let interrupted = AgentSession::restore(session.snapshot().unwrap()).unwrap();
+            assert_snapshot_roundtrips(&interrupted);
+            session.observe(id, 0, "/workspace").unwrap();
+            assert_snapshot_roundtrips(&session);
+
+            if max_turns == 2 {
+                session.model_failed("provider unavailable").unwrap();
+                assert_snapshot_roundtrips(&session);
+                session.retry_model().unwrap();
+                assert!(matches!(
+                    session.accept_model_reply("not action JSON"),
+                    Err(SessionError::Protocol(_))
+                ));
+                assert_eq!(session.state(), AgentState::TurnLimitReached);
+                assert_snapshot_roundtrips(&session);
+                continue;
+            }
+            assert!(matches!(
+                session.model_failed("provider unavailable"),
+                Err(SessionError::InvalidTransition {
+                    state: AgentState::TurnLimitReached,
+                    ..
+                })
+            ));
+            let mut snapshot = session.snapshot().unwrap();
+            snapshot
+                .transcript
+                .push(Turn::ProtocolError("provider unavailable".into()));
+            let mut compacted = snapshot.clone();
+            compacted.transcript.remove(0);
+            compacted.transcript_truncated = true;
+            for invalid in [snapshot, compacted] {
+                let decoded = AgentSessionSnapshot::from_json(&invalid.to_json().unwrap()).unwrap();
+                assert!(matches!(
+                    AgentSession::restore(decoded),
+                    Err(AgentSnapshotError::Invalid(reason))
+                        if reason.contains("model diagnostic follows an exhausted")
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn restore_rejects_post_limit_user_input_after_manual_review() {
+        for max_turns in [1, 2] {
+            let mut session = AgentSession::new(max_turns);
+            session.submit_user("inspect").unwrap();
+            let id = accept_run_proposal(&mut session, "pwd");
+            session.edit_for_manual_review(id, "pwd").unwrap();
+            assert_snapshot_roundtrips(&session);
+
+            if max_turns == 2 {
+                session.submit_user("again").unwrap();
+                session.model_failed("provider unavailable").unwrap();
+                assert_snapshot_roundtrips(&session);
+                continue;
+            }
+            assert_eq!(
+                session.submit_user("again"),
+                Err(SessionError::TurnLimitReached)
+            );
+            let mut snapshot = session.snapshot().unwrap();
+            snapshot.transcript.extend([
+                Turn::User("again".into()),
+                Turn::ProtocolError("provider unavailable".into()),
+            ]);
+            let decoded = AgentSessionSnapshot::from_json(&snapshot.to_json().unwrap()).unwrap();
+            assert!(matches!(
+                AgentSession::restore(decoded),
+                Err(AgentSnapshotError::Invalid(reason))
+                    if reason.contains("user turn follows an exhausted")
+            ));
+        }
     }
 
     #[test]
@@ -4661,6 +5581,7 @@ mod tests {
         assert!(!first.is_active());
         assert_eq!(session.turns_used(), 1);
         assert!(session.can_retry_model());
+        assert_transcript_byte_accounting(&session);
         session.retry_model().unwrap();
         let current = session.model_request_token().unwrap();
         assert_eq!(
@@ -4941,6 +5862,92 @@ mod tests {
         assert!(native.ends_with("Continue by calling exactly one tool: run, say, or done."));
         assert!(!native.contains("JSON object"));
         assert!(native.contains("User: inspect"));
+    }
+
+    #[test]
+    fn user_prompt_keeps_complete_entries_and_reports_both_omission_budgets() {
+        fn assert_matches_joined_prompt(session: &AgentSession) {
+            for (protocol, closing) in [
+                (
+                    AgentProtocol::Text,
+                    "Reply with exactly one JSON object from the protocol; no markdown.",
+                ),
+                (
+                    AgentProtocol::NativeTools,
+                    "Continue by calling exactly one tool: run, say, or done.",
+                ),
+            ] {
+                let mut entries = Vec::new();
+                if session.transcript_truncated {
+                    entries.push(
+                        "[older Agent activity was omitted by the in-memory safety budget]".into(),
+                    );
+                }
+                entries.extend(session.transcript.iter().map(Turn::to_prompt));
+                entries.push(closing.into());
+                let joined = entries.join(PROMPT_SEPARATOR);
+                let prompt = session.build_user_prompt_with(protocol);
+                if joined.len() <= MAX_TRANSCRIPT_BYTES {
+                    assert_eq!(prompt, joined);
+                } else {
+                    assert!(prompt.len() <= MAX_TRANSCRIPT_BYTES);
+                    assert!(prompt.contains(PROMPT_HISTORY_OMITTED));
+                    assert_eq!(
+                        prompt.starts_with(STORED_HISTORY_OMITTED),
+                        session.transcript_truncated
+                    );
+                    assert!(prompt.ends_with(closing));
+                    for entry in prompt
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("Assistant: "))
+                    {
+                        assert!(serde_json::from_str::<Value>(entry).is_ok());
+                    }
+                }
+            }
+        }
+
+        let mut session = AgentSession::new(80);
+        assert_matches_joined_prompt(&session);
+        let payload = "路径🙂=\"a\\b\"\n".repeat(180);
+        let reply = serde_json::json!({"action": "say", "message": payload}).to_string();
+        for index in 1..=40 {
+            session.submit_user(&payload).unwrap();
+            session.accept_model_reply(&reply).unwrap();
+            if matches!(index, 1 | 7 | 40) {
+                assert_matches_joined_prompt(&session);
+            }
+        }
+        assert!(session.transcript_truncated);
+    }
+
+    #[test]
+    fn prompt_lengths_match_escaped_actions_and_signed_exit_codes() {
+        let message = "路径🙂\0\t\n\"\\";
+        let command = "printf '%s' '\"\\🙂'";
+        let say = Turn::AssistantSay(message.into());
+        let run = Turn::AssistantProposed {
+            id: ProposalId(1),
+            command: command.into(),
+            status: ProposalStatus::Approved,
+        };
+        assert_eq!(say.prompt_len(), say.to_prompt().len());
+        assert_eq!(run.prompt_len(), run.to_prompt().len());
+        assert_eq!(
+            say.to_prompt(),
+            format!(
+                "Assistant: {}",
+                serde_json::json!({"action": "say", "message": message})
+            )
+        );
+        for exit_code in [i32::MIN, -100, -1, 0, 1, 100, i32::MAX] {
+            let observation = Turn::Observation {
+                proposal_id: ProposalId(1),
+                exit_code,
+                output_sample: "完成🙂".into(),
+            };
+            assert_eq!(observation.prompt_len(), observation.to_prompt().len());
+        }
     }
 
     #[test]

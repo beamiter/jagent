@@ -1,6 +1,7 @@
 //! Typed host observations, never model-supplied measurements or instructions.
 use crate::research::{
-    finite, integer, object, require, trial_id, ResearchContext, ResearchError, Result,
+    completed, decimal::exact_score_eq, finite, integer, object, require, trial_id,
+    wire::ScoredRow, ResearchError, Result,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -23,53 +24,68 @@ fn status(value: &Value) -> Result<&str> {
     Ok(value)
 }
 
-fn validate_binding(record: &Value, context: &ResearchContext) -> Result<()> {
-    let Some(id) = record["trial_id"].as_str() else {
-        return Ok(());
-    };
-    let snapshot = context.as_json();
-    let visible = snapshot["recent_trials"]
-        .as_array()
-        .expect("validated context trials")
-        .iter()
-        .find(|trial| trial["id"] == id);
-    if let Some(trial) = visible {
+fn validate_visible_trial(record: &Value, trial: &Value) -> Result<()> {
+    require(
+        record["status"] == trial["status"],
+        "feedback status contradicts visible trial",
+    )?;
+    for stage in ["screen", "confirm"] {
+        // A missing context score and a null feedback score both mean no evidence.
         require(
-            record["status"] == trial["status"],
-            "feedback status contradicts visible trial",
-        )?;
-        for stage in ["screen", "confirm"] {
-            // Both sides have already been validated as finite numbers or
-            // absent evidence. Compare numeric meaning, not JSON spelling.
-            require(
-                record["scores"][stage].as_f64() == trial["scores"][stage].as_f64(),
-                "feedback scores contradict visible trial",
-            )?;
-        }
-    } else {
-        require(
-            snapshot["omitted_trials"]
-                .as_u64()
-                .expect("validated omitted count")
-                > 0,
-            "feedback trial is absent from complete history",
+            record["scores"][stage].is_null() == trial["scores"][stage].is_null(),
+            "feedback scores contradict visible trial",
         )?;
     }
     Ok(())
 }
 
-pub(super) fn validate(value: &Value, version: u64, context: &ResearchContext) -> Result<()> {
+pub(super) fn reconcile_scores(
+    feedback: &[ScoredRow],
+    visible: &[ScoredRow],
+    pairs: &[(usize, usize)],
+) -> Result<()> {
+    for &(record, trial) in pairs {
+        for stage in ["screen", "confirm"] {
+            require(
+                match (feedback[record].score(stage), visible[trial].score(stage)) {
+                    (Some(a), Some(b)) => exact_score_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                },
+                "feedback scores contradict visible trial",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate(
+    value: &Value,
+    version: u64,
+    snapshot: &Value,
+    omitted_trial_ids: &HashSet<&str>,
+) -> Result<Vec<(usize, usize)>> {
     let records = value
         .as_array()
         .ok_or(ResearchError("expected feedback array"))?;
     require(records.len() <= 4, "too many feedback records")?;
-    let mut previous = 0;
-    let mut trials = HashSet::new();
-    for record in records {
-        if version == 1 {
+    if version == 1 {
+        for record in records {
             status(record)?;
-            continue;
         }
+        return Ok(Vec::new());
+    }
+
+    let visible = snapshot["recent_trials"]
+        .as_array()
+        .expect("validated context trials");
+    let best = snapshot["best"]["id"].as_str();
+    let mut omitted_identities = omitted_trial_ids.len() as u64;
+    let mut previous = 0;
+    let mut previous_visible_trial = None;
+    let mut trials = HashSet::new();
+    let mut score_pairs = Vec::with_capacity(records.len());
+    for (record_index, record) in records.iter().enumerate() {
         object(
             record,
             &[
@@ -121,8 +137,9 @@ pub(super) fn validate(value: &Value, version: u64, context: &ResearchContext) -
             ),
         };
         require(valid_code, "feedback failure code contradicts status")?;
-        let bound = !record["trial_id"].is_null();
-        if bound {
+        let id = if record["trial_id"].is_null() {
+            None
+        } else {
             let id = trial_id(&record["trial_id"])?;
             require(trials.insert(id), "duplicate feedback trial")?;
             require(
@@ -132,7 +149,9 @@ pub(super) fn validate(value: &Value, version: u64, context: &ResearchContext) -
                 ),
                 "feedback trial precedes admission",
             )?;
-        }
+            Some(id)
+        };
+        let bound = id.is_some();
         object(&record["scores"], &["screen", "confirm"])?;
         for stage in ["screen", "confirm"] {
             let score = &record["scores"][stage];
@@ -171,7 +190,46 @@ pub(super) fn validate(value: &Value, version: u64, context: &ResearchContext) -
                 "evaluation failure lacks a completed stage",
             )?;
         }
-        validate_binding(record, context)?;
+        if let Some(id) = id {
+            if let Some((trial_index, trial)) = visible
+                .iter()
+                .enumerate()
+                .find(|(_, trial)| trial["id"] == id)
+            {
+                // Recovery can link an earlier attempt to a later admission.
+                if stage != "recovered_without_replay" {
+                    require(
+                        previous_visible_trial.is_none_or(|previous| previous < trial_index),
+                        "feedback contradicts visible trial order",
+                    )?;
+                    previous_visible_trial = Some(trial_index);
+                }
+                validate_visible_trial(record, trial)?;
+                if !record["scores"]["screen"].is_null() {
+                    score_pairs.push((record_index, trial_index));
+                }
+            } else if Some(id) == best {
+                // `kept` is the only incumbent status in the feedback vocabulary.
+                require(
+                    id != "baseline" && outcome == "kept",
+                    "feedback status contradicts omitted incumbent",
+                )?;
+            } else if omitted_trial_ids.contains(id) {
+                require(
+                    completed(outcome),
+                    "feedback status contradicts omitted parent",
+                )?;
+            } else {
+                omitted_identities += 1;
+            }
+        }
     }
-    Ok(())
+    require(
+        omitted_identities
+            <= snapshot["omitted_trials"]
+                .as_u64()
+                .expect("validated omitted count"),
+        "feedback trial identities exceed omitted history",
+    )?;
+    Ok(score_pairs)
 }

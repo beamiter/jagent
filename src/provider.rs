@@ -8,13 +8,14 @@
 //! [`build_chat_request`] compatibility entry point returns only the request.
 
 use crate::safety::is_unsafe_invisible_char;
-use crate::text::{ceil_char_boundary, elide_middle, floor_char_boundary};
+use crate::text::{elide_middle, elided_parts, fitting_elision_limit, ELISION_MARKER};
 use crate::tools::{agent_body_fields, AgentProtocol};
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::io::{self, Write};
 use std::str::FromStr;
+use std::sync::OnceLock;
 
 pub const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 pub const MAX_MODEL_TEXT_BYTES: usize = 256 * 1024;
@@ -444,10 +445,8 @@ impl ChatConfig {
         }
     }
 
-    /// Reject any configuration this crate would otherwise turn into a
-    /// request. Every bound here is the library's own: an integration may add
-    /// stricter policy, but it can no longer be the only thing standing
-    /// between a hostile settings file and an outbound HTTP request.
+    /// Validate the fields of a provider configuration. Request builders also
+    /// check that the selected provider's required credentials are present.
     pub fn validate(&self) -> Result<(), ProviderError> {
         validate_model(&self.model)?;
         // Validate the exact bytes that request construction will use. The
@@ -629,7 +628,8 @@ fn is_url_ipv4_number(label: &str) -> bool {
         .strip_prefix("0x")
         .or_else(|| label.strip_prefix("0X"))
     {
-        return !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
+        // URL parsers can interpret a bare hexadecimal prefix as zero.
+        return hex.bytes().all(|byte| byte.is_ascii_hexdigit());
     }
     label.bytes().all(|byte| byte.is_ascii_digit())
 }
@@ -700,7 +700,8 @@ pub fn bound_history(history: &[Message]) -> (Vec<Message>, usize) {
 ///
 /// `changed_history_turns` counts retained turns changed by the caller's
 /// preparation hook (for example secret redaction). `elided_history_turns`
-/// counts retained turns whose prepared text exceeded the per-turn budget.
+/// counts retained turns shortened to fit byte budgets during preparation or
+/// provider bounding.
 /// Together with `omitted_history_turns`, these fields make every lossy
 /// history transformation visible without including any sensitive content in
 /// the report itself.
@@ -714,7 +715,7 @@ pub struct HistoryReport {
     pub omitted_history_turns: usize,
     /// Number of retained turns changed by the preparation hook.
     pub changed_history_turns: usize,
-    /// Number of retained turns shortened by middle elision.
+    /// Number of retained turns shortened to fit byte budgets.
     pub elided_history_turns: usize,
     /// UTF-8 text bytes retained across the sent turns, excluding JSON and
     /// provider framing overhead.
@@ -725,13 +726,24 @@ pub struct HistoryReport {
 }
 
 /// A bounded history together with a complete loss/preparation report.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Debug formatting includes the message count and report.
+#[derive(Clone, PartialEq, Eq)]
 #[must_use = "inspect report before sending a request built from this history"]
 pub struct PreparedHistory {
     /// Bounded turns, kept in their original chronological order.
     pub messages: Vec<Message>,
     /// Non-sensitive diagnostics for the preparation and bounding pass.
     pub report: HistoryReport,
+}
+
+impl std::fmt::Debug for PreparedHistory {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreparedHistory")
+            .field("message_count", &self.messages.len())
+            .field("report", &self.report)
+            .finish_non_exhaustive()
+    }
 }
 
 /// [`bound_history`] with machine-readable diagnostics for elision as well as
@@ -769,6 +781,30 @@ pub fn bound_history_cow_with_report<'a>(
     history: &'a [Message],
     prepare: impl Fn(&'a str) -> Cow<'a, str>,
 ) -> PreparedHistory {
+    // Preserve when public hooks run, including on the first candidate
+    // whose prepared text overflows the remaining history budget.
+    prepare_and_bound_history(history, false, |turn| {
+        let prepared = prepare(&turn.text);
+        let changed = prepared.as_ref() != turn.text;
+        (prepared, changed, false)
+    })
+}
+
+/// Prepare turns with access to their roles before applying provider budgets.
+/// The hook returns the prepared text and whether it changed or elided any of
+/// the turn's content. Its elision is counted together with provider elision.
+pub(crate) fn bound_history_turns_with_report<'a>(
+    history: &'a [Message],
+    prepare: impl Fn(&'a Message) -> (Cow<'a, str>, bool, bool),
+) -> PreparedHistory {
+    prepare_and_bound_history(history, true, prepare)
+}
+
+fn prepare_and_bound_history<'a>(
+    history: &'a [Message],
+    skip_impossible_turns: bool,
+    prepare: impl Fn(&'a Message) -> (Cow<'a, str>, bool, bool),
+) -> PreparedHistory {
     struct PreparedTurn {
         message: Message,
         json_bytes: usize,
@@ -783,15 +819,43 @@ pub fn bound_history_cow_with_report<'a>(
         if retained_reversed.len() >= MAX_REQUEST_HISTORY_TURNS {
             break;
         }
-        let prepared = prepare(&turn.text);
-        let changed = prepared.as_ref() != turn.text;
-        let (text, elided, message_bytes) = bound_history_turn(turn.role, &prepared);
-        let cost = message_bytes.saturating_add(usize::from(!retained_reversed.is_empty()));
+        let separator = usize::from(!retained_reversed.is_empty());
+        // An empty message still needs its JSON envelope and separator.
+        // Skip internal preparation when no possible result can fit.
+        if skip_impossible_turns
+            && retained_bytes + separator + history_turn_wire_bytes(turn.role, "")
+                > MAX_REQUEST_HISTORY_BYTES
+        {
+            break;
+        }
+        let (prepared, changed, preparation_elided) = prepare(turn);
+        let (limit, contents_bytes) = fitting_json_string(
+            &prepared,
+            MAX_REQUEST_TURN_BYTES,
+            history_turn_content_budget(turn.role),
+        );
+        let message_bytes = history_turn_wire_overhead(turn.role) + 2 + contents_bytes;
+        let cost = message_bytes.saturating_add(separator);
         if !retained_reversed.is_empty()
             && retained_bytes.saturating_add(cost) > MAX_REQUEST_HISTORY_BYTES
         {
             break;
         }
+        // Materialize the sample only after admission. An already owned
+        // prepared turn can move directly into the retained history.
+        let elided = limit < prepared.len();
+        let text = if elided {
+            elide_middle(&prepared, limit)
+        } else {
+            match prepared {
+                // Preparation can reduce a very large input to a small
+                // string without releasing its former allocation.
+                Cow::Owned(text) if text.capacity() > text.len().saturating_mul(2) => {
+                    text.as_str().to_owned()
+                }
+                prepared => prepared.into_owned(),
+            }
+        };
         retained_bytes = retained_bytes.saturating_add(cost);
         retained_reversed.push(PreparedTurn {
             message: Message {
@@ -800,23 +864,20 @@ pub fn bound_history_cow_with_report<'a>(
             },
             json_bytes: message_bytes,
             changed,
-            elided,
+            elided: preparation_elided || elided,
         });
     }
-    retained_reversed.reverse();
-    let mut omitted_history_turns = history.len().saturating_sub(retained_reversed.len());
-    while retained_reversed.len() > 1
-        && retained_reversed
-            .first()
-            .is_some_and(|turn| turn.message.role == Role::Assistant)
-    {
-        retained_reversed.remove(0);
-        omitted_history_turns = omitted_history_turns.saturating_add(1);
-    }
+    // Drop orphaned oldest assistant turns in place. An assistant-only
+    // window still retains its newest turn for compatibility.
+    let retained_count = retained_reversed
+        .iter()
+        .rposition(|turn| turn.message.role != Role::Assistant)
+        .map_or(1, |index| index + 1);
+    retained_reversed.truncate(retained_count);
     let report = HistoryReport {
         input_history_turns: history.len(),
         sent_history_turns: retained_reversed.len(),
-        omitted_history_turns,
+        omitted_history_turns: history.len().saturating_sub(retained_reversed.len()),
         changed_history_turns: retained_reversed.iter().filter(|turn| turn.changed).count(),
         elided_history_turns: retained_reversed.iter().filter(|turn| turn.elided).count(),
         sent_history_text_bytes: retained_reversed
@@ -832,57 +893,77 @@ pub fn bound_history_cow_with_report<'a>(
     PreparedHistory {
         messages: retained_reversed
             .into_iter()
+            .rev()
             .map(|turn| turn.message)
             .collect(),
         report,
     }
 }
 
-fn bound_history_turn(role: Role, text: &str) -> (String, bool, usize) {
-    let initial_limit = text.len().min(MAX_REQUEST_TURN_BYTES);
-    let initial_bytes = elided_history_turn_wire_bytes(role, text, initial_limit);
-    if initial_bytes <= MAX_REQUEST_HISTORY_BYTES {
-        let bounded = elide_middle(text, initial_limit);
-        return (bounded, initial_limit < text.len(), initial_bytes);
-    }
-
-    // Find the largest raw-text budget whose JSON representation still fits.
-    // The oracle computes slices without allocating, so hostile escape-heavy
-    // text causes exactly one final sample allocation rather than one per
-    // search step.
-    let mut low = 0_usize;
-    let mut high = initial_limit;
-    while low < high {
-        let middle = low + (high - low).div_ceil(2);
-        if elided_history_turn_wire_bytes(role, text, middle) <= MAX_REQUEST_HISTORY_BYTES {
-            low = middle;
-        } else {
-            high = middle - 1;
-        }
-    }
-    let bounded = elide_middle(text, low);
-    let bytes = history_turn_wire_bytes(role, &bounded);
-    (bounded, low < text.len(), bytes)
+/// Bound one UTF-8 string against both its raw and compact JSON byte budgets.
+/// The encoded count excludes the surrounding quote bytes.
+pub(crate) fn bound_json_string(
+    text: &str,
+    raw_limit: usize,
+    content_limit: usize,
+) -> (String, bool, usize) {
+    let (limit, bytes) = fitting_json_string(text, raw_limit, content_limit);
+    (elide_middle(text, limit), limit < text.len(), bytes)
 }
 
-fn elided_history_turn_wire_bytes(role: Role, text: &str, max_bytes: usize) -> usize {
-    if text.len() <= max_bytes {
-        return history_turn_wire_bytes(role, text);
+fn fitting_json_string(text: &str, raw_limit: usize, content_limit: usize) -> (usize, usize) {
+    let initial_limit = text.len().min(raw_limit);
+    let [mut head, marker, mut tail] = elided_parts(text, initial_limit);
+    let [mut head_bytes, marker_bytes, mut tail_bytes] =
+        [head, marker, tail].map(json_string_contents_len);
+    let initial_bytes = head_bytes
+        .saturating_add(marker_bytes)
+        .saturating_add(tail_bytes);
+    if initial_bytes <= content_limit {
+        return (initial_limit, initial_bytes);
     }
-    const MARKER: &str = "\n\n… [bytes elided] …\n\n";
-    let retained_budget = max_bytes.saturating_sub(MARKER.len());
-    if retained_budget == 0 {
-        return history_turn_wire_bytes(role, &text[..floor_char_boundary(text, max_bytes)]);
+
+    // Consecutive candidates share most retained bytes. Count only the
+    // changed portions of each edge as the search moves between samples.
+    let marker_bytes = json_string_contents_len(ELISION_MARKER);
+    let mut measure = |limit| {
+        let [next_head, marker, next_tail] = elided_parts(text, limit);
+        head_bytes = resized_json_edge_len(head, next_head, head_bytes, false);
+        tail_bytes = resized_json_edge_len(tail, next_tail, tail_bytes, true);
+        (head, tail) = (next_head, next_tail);
+        head_bytes
+            .saturating_add(tail_bytes)
+            .saturating_add(if marker.is_empty() { 0 } else { marker_bytes })
+    };
+    let limit = fitting_elision_limit(initial_limit - 1, |limit| measure(limit) <= content_limit);
+    (limit, measure(limit))
+}
+
+fn resized_json_edge_len(previous: &str, next: &str, encoded: usize, suffix: bool) -> usize {
+    if previous.len() == next.len() {
+        return encoded;
     }
-    let head_budget = retained_budget / 2;
-    let tail_budget = retained_budget.saturating_sub(head_budget);
-    let head = &text[..floor_char_boundary(text, head_budget)];
-    let tail = &text[ceil_char_boundary(text, text.len().saturating_sub(tail_budget))..];
-    history_turn_wire_overhead(role)
-        .saturating_add(json_string_contents_len(head))
-        .saturating_add(json_string_contents_len(MARKER))
-        .saturating_add(json_string_contents_len(tail))
-        .saturating_add(2)
+    if encoded == usize::MAX {
+        return json_string_contents_len(next);
+    }
+    let growing = next.len() > previous.len();
+    let (longer, shorter) = if growing {
+        (next, previous)
+    } else {
+        (previous, next)
+    };
+    // Both slices start, or end, at the same UTF-8 boundary in the source.
+    let changed = if suffix {
+        &longer[..longer.len() - shorter.len()]
+    } else {
+        &longer[shorter.len()..]
+    };
+    let bytes = json_string_contents_len(changed);
+    if growing {
+        encoded.saturating_add(bytes)
+    } else {
+        encoded - bytes
+    }
 }
 
 fn history_turn_wire_bytes(role: Role, text: &str) -> usize {
@@ -897,15 +978,38 @@ fn history_turn_wire_overhead(role: Role) -> usize {
     b"{\"role\":\"\",\"content\":}".len() + role.as_str().len()
 }
 
-fn json_string_contents_len(text: &str) -> usize {
-    text.chars().fold(0_usize, |bytes, character| {
-        let encoded = match character {
-            '"' | '\\' | '\u{0008}' | '\t' | '\n' | '\u{000c}' | '\r' => 2,
-            '\u{0000}'..='\u{001f}' => 6,
-            _ => character.len_utf8(),
-        };
-        bytes.saturating_add(encoded)
-    })
+/// Available JSON content bytes for a single retained history turn.
+pub(crate) fn history_turn_content_budget(role: Role) -> usize {
+    MAX_REQUEST_HISTORY_BYTES - history_turn_wire_overhead(role) - 2
+}
+
+/// Compact JSON bytes inside a string's quotes. UTF-8 bytes stay unchanged
+/// except for ASCII escapes, so no code-point decoding is needed.
+pub(crate) fn json_string_contents_len(text: &str) -> usize {
+    const EXTRA_ESCAPE_BYTES: [u8; 256] = {
+        let mut table = [0; 256];
+        let mut byte = 0;
+        while byte < table.len() {
+            table[byte] = match byte as u8 {
+                b'"' | b'\\' | b'\x08' | b'\t' | b'\n' | b'\x0c' | b'\r' => 1,
+                0..=0x1f => 5,
+                _ => 0,
+            };
+            byte += 1;
+        }
+        table
+    };
+    // Each byte contributes up to five extra bytes. Cap each subtotal so
+    // only the outer saturation is needed, even for very large inputs.
+    text.as_bytes()
+        .chunks(usize::MAX / 5)
+        .fold(text.len(), |bytes, chunk| {
+            let extra = chunk
+                .iter()
+                .map(|&byte| usize::from(EXTRA_ESCAPE_BYTES[usize::from(byte)]))
+                .sum::<usize>();
+            bytes.saturating_add(extra)
+        })
 }
 
 /// Build one bounded chat POST, discarding the number of history turns this
@@ -1115,6 +1219,22 @@ fn validate_prepared_history(history: &[Message]) -> Result<(), ProviderError> {
     Ok(())
 }
 
+/// Check request-specific requirements after configuration validation.
+pub(crate) fn validate_request_inputs(
+    config: &ChatConfig,
+    system: Option<&str>,
+) -> Result<(), ProviderError> {
+    if system.is_some_and(|system| system.len() > MAX_REQUEST_SYSTEM_BYTES) {
+        return Err(ProviderError::InvalidConfiguration(format!(
+            "system prompt exceeds the {MAX_REQUEST_SYSTEM_BYTES}-byte request limit"
+        )));
+    }
+    if config.provider == Provider::Anthropic && config.api_key.is_none() {
+        return Err(ProviderError::MissingApiKey(config.provider));
+    }
+    Ok(())
+}
+
 fn build_request_with_history(
     config: &ChatConfig,
     system: Option<&str>,
@@ -1124,13 +1244,7 @@ fn build_request_with_history(
 ) -> Result<BuiltRequest, ProviderError> {
     let url = config.endpoint()?;
     let _extension_json_bytes = validate_extra_body_fields(extra_body_fields)?;
-    if let Some(system) = system {
-        if system.len() > MAX_REQUEST_SYSTEM_BYTES {
-            return Err(ProviderError::InvalidConfiguration(format!(
-                "system prompt exceeds the {MAX_REQUEST_SYSTEM_BYTES}-byte request limit"
-            )));
-        }
-    }
+    validate_request_inputs(config, system)?;
     // Public compatibility builders always bound their input. The high-level
     // preparer can borrow its canonical window after independently validating
     // it, without allocating a duplicate Vec<String> merely to prove that
@@ -1162,16 +1276,14 @@ fn build_request_with_history(
             }
         }
     }
-    let mut body = request_body(config, system, &history, stream);
-    if !body.is_object() {
-        return Err(ProviderError::InvalidConfiguration(
-            "provider request body is not a JSON object".into(),
-        ));
-    }
-    for (field, value) in extra_body_fields {
-        body[*field] = value.clone();
-    }
-    let body = serde_json::to_string(&body).map_err(|_| {
+    let body = serde_json::to_string(&request_body(
+        config,
+        system,
+        &history,
+        stream,
+        extra_body_fields,
+    ))
+    .map_err(|_| {
         ProviderError::InvalidConfiguration("provider request JSON could not be encoded".into())
     })?;
     if body.len() > MAX_REQUEST_JSON_BYTES {
@@ -1256,99 +1368,146 @@ fn validate_extra_body_fields(
 }
 
 fn encoded_json_len(value: &Value, limit: usize) -> Result<usize, ProviderError> {
-    struct CountingWriter {
-        bytes: usize,
-        limit: usize,
-    }
-
-    impl Write for CountingWriter {
-        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-            if buffer.len() > self.limit.saturating_sub(self.bytes) {
-                return Err(io::Error::other("encoded JSON byte limit exceeded"));
-            }
-            self.bytes += buffer.len();
-            Ok(buffer.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut writer = CountingWriter { bytes: 0, limit };
-    serde_json::to_writer(&mut writer, value).map_err(|_| {
+    crate::json::encoded_len(value, limit).map_err(|_| {
         ProviderError::InvalidConfiguration(format!(
             "provider extension would make the encoded request body exceed its {limit}-byte extension limit"
         ))
-    })?;
-    Ok(writer.bytes)
+    })
 }
 
-fn request_body(
-    config: &ChatConfig,
-    system: Option<&str>,
-    history: &[Message],
-    stream: bool,
-) -> Value {
-    let mut messages: Vec<Value> = history
-        .iter()
-        .map(|turn| json!({"role": turn.role.as_str(), "content": turn.text}))
-        .collect();
-    match config.provider {
-        Provider::Anthropic => {
-            let mut body = json!({
-                "model": config.model,
-                "max_tokens": config.max_tokens,
-                "messages": messages,
-            });
-            if let Some(system) = system {
-                body["system"] = Value::String(system.to_string());
-            }
-            if let Some(temperature) = config.temperature {
-                body["temperature"] = json!(temperature);
-            }
-            if stream {
-                body["stream"] = json!(true);
-            }
-            body
+#[derive(Serialize)]
+#[serde(untagged)]
+enum RequestField<'a> {
+    Text(&'a str),
+    Json(Cow<'a, Value>),
+    Messages(RequestMessages<'a>),
+}
+
+struct RequestBody<'a>(Vec<(&'static str, RequestField<'a>)>);
+
+impl Serialize for RequestBody<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(key, value)| (key, value)))
+    }
+}
+
+struct RequestMessages<'a> {
+    system: Option<&'a str>,
+    history: &'a [Message],
+    role_first: bool,
+}
+
+impl Serialize for RequestMessages<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let message = |role, content| RequestMessage {
+            role,
+            content,
+            role_first: self.role_first,
+        };
+        serializer.collect_seq(
+            self.system
+                .into_iter()
+                .map(|content| message("system", content))
+                .chain(
+                    self.history
+                        .iter()
+                        .map(|turn| message(turn.role.as_str(), &turn.text)),
+                ),
+        )
+    }
+}
+
+struct RequestMessage<'a> {
+    role: &'static str,
+    content: &'a str,
+    role_first: bool,
+}
+
+impl Serialize for RequestMessage<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut message = serializer.serialize_struct("RequestMessage", 2)?;
+        if self.role_first {
+            message.serialize_field("role", self.role)?;
+            message.serialize_field("content", self.content)?;
+        } else {
+            message.serialize_field("content", self.content)?;
+            message.serialize_field("role", self.role)?;
         }
-        Provider::OpenAiCompatible => {
-            if let Some(system) = system {
-                messages.insert(0, json!({"role": "system", "content": system}));
+        message.end()
+    }
+}
+
+fn json_keeps_insertion_order() -> bool {
+    // Downstream feature unification can enable serde_json's preserve_order
+    // without enabling a feature on jagent. Match the order of the maps this
+    // serializer replaces, rather than imposing an independent wire order.
+    static KEEPS_INSERTION_ORDER: OnceLock<bool> = OnceLock::new();
+    *KEEPS_INSERTION_ORDER.get_or_init(|| {
+        let order = json!({"role": null, "content": null});
+        order
+            .as_object()
+            .and_then(|map| map.keys().next())
+            .is_some_and(|key| key == "role")
+    })
+}
+
+fn request_body<'a>(
+    config: &'a ChatConfig,
+    system: Option<&'a str>,
+    history: &'a [Message],
+    stream: bool,
+    extra: &'a [(&'static str, Value)],
+) -> RequestBody<'a> {
+    let insertion_order = json_keeps_insertion_order();
+    let messages = RequestField::Messages(RequestMessages {
+        system: if config.provider == Provider::Anthropic {
+            None
+        } else {
+            system
+        },
+        history,
+        role_first: insertion_order,
+    });
+    let value = |value| RequestField::Json(Cow::Owned(value));
+    let mut fields = Vec::with_capacity(6 + extra.len());
+    fields.push(("model", RequestField::Text(&config.model)));
+    match config.provider {
+        Provider::Anthropic | Provider::OpenAiCompatible => {
+            fields.push(("max_tokens", value(json!(config.max_tokens))));
+            fields.push(("messages", messages));
+            if let Some(system) = system.filter(|_| config.provider == Provider::Anthropic) {
+                fields.push(("system", RequestField::Text(system)));
             }
-            let mut body = json!({
-                "model": config.model,
-                "max_tokens": config.max_tokens,
-                "messages": messages,
-            });
             if let Some(temperature) = config.temperature {
-                body["temperature"] = json!(temperature);
+                fields.push(("temperature", value(json!(temperature))));
             }
             if stream {
-                body["stream"] = json!(true);
-                // Most Chat Completions servers only report token usage during
-                // streaming when asked; the parser treats the frame as optional
-                // so servers that ignore this stay compatible.
-                body["stream_options"] = json!({"include_usage": true});
+                fields.push(("stream", value(json!(true))));
+                if config.provider == Provider::OpenAiCompatible {
+                    // Usage-only tail frames are optional even when requested.
+                    fields.push(("stream_options", value(json!({"include_usage": true}))));
+                }
             }
-            body
         }
         Provider::Ollama => {
-            if let Some(system) = system {
-                messages.insert(0, json!({"role": "system", "content": system}));
-            }
-            let mut body = json!({
-                "model": config.model,
-                "messages": messages,
-                "stream": stream,
-                "options": {"num_predict": config.max_tokens},
-            });
+            let mut options = json!({"num_predict": config.max_tokens});
             if let Some(temperature) = config.temperature {
-                body["options"]["temperature"] = json!(temperature);
+                options["temperature"] = json!(temperature);
             }
-            body
+            fields.push(("messages", messages));
+            fields.push(("stream", value(json!(stream))));
+            fields.push(("options", value(options)));
         }
     }
+    fields.extend(
+        extra
+            .iter()
+            .map(|(key, value)| (*key, RequestField::Json(Cow::Borrowed(value)))),
+    );
+    if !insertion_order {
+        fields.sort_unstable_by_key(|(key, _)| *key);
+    }
+    RequestBody(fields)
 }
 
 /// Token usage reported by the provider, when the response carries it.
@@ -1378,8 +1537,7 @@ pub struct ChatResponse {
 /// already decode the body, but those make the transport's own envelope limit
 /// an integration requirement.
 pub fn parse_chat_response_bytes(provider: Provider, body: &[u8]) -> Result<String, ProviderError> {
-    let parsed = parse_chat_response_full_bytes(provider, body)?;
-    Ok(chat_response_text(parsed))
+    chat_response_text(parse_chat_response_full_bytes(provider, body)?)
 }
 
 /// Parse one non-streaming chat response into its structured parts from a
@@ -1398,7 +1556,8 @@ pub fn parse_chat_response_full_bytes(
 
 /// Extract the assistant text from one non-streaming chat response.
 /// A provider-reported generation bound is surfaced as a visible trailing
-/// note, never as an error, so partial answers stay reviewable.
+/// note when the response contains text. Explicit provider failures and
+/// streamed OpenAI chunks return a validation error.
 ///
 /// `response` is already decoded. This API is only for trusted or
 /// already-bounded caller-owned values: the caller's transport must have
@@ -1406,19 +1565,21 @@ pub fn parse_chat_response_full_bytes(
 /// [`parse_chat_response_bytes`] does that for integrations that do not need
 /// structured metadata.
 pub fn parse_chat_response(provider: Provider, response: &Value) -> Result<String, ProviderError> {
-    let parsed = parse_chat_response_full(provider, response)?;
-    Ok(chat_response_text(parsed))
+    chat_response_text(parse_chat_response_full(provider, response)?)
 }
 
-fn chat_response_text(parsed: ChatResponse) -> String {
+fn chat_response_text(parsed: ChatResponse) -> Result<String, ProviderError> {
     let mut text = parsed.text;
     if parsed.reached_token_limit {
+        if text.trim().is_empty() {
+            return Err(ProviderError::EmptyResponse);
+        }
         text.push_str(
             "\n\n[Response reached a provider generation limit and may be incomplete. \
              Ask to continue or adjust the model/token limits.]",
         );
     }
-    text
+    Ok(text)
 }
 
 /// [`parse_chat_response`] returning the structured parts: raw text, the
@@ -1431,6 +1592,100 @@ fn chat_response_text(parsed: ChatResponse) -> String {
 pub fn parse_chat_response_full(
     provider: Provider,
     response: &Value,
+) -> Result<ChatResponse, ProviderError> {
+    validate_chat_response_status(provider, response)?;
+    let response = chat_response_parts(provider, response, true)?;
+    if !response.reached_token_limit && response.text.trim().is_empty() {
+        return Err(ProviderError::EmptyResponse);
+    }
+    Ok(response)
+}
+
+fn validate_chat_response_status(
+    provider: Provider,
+    response: &Value,
+) -> Result<(), ProviderError> {
+    if let Some(object) = response.as_object() {
+        reject_provider_error_field(object)?;
+    }
+    match provider {
+        Provider::Anthropic => validate_anthropic_chat_completion(response),
+        Provider::OpenAiCompatible => {
+            let choice = response.pointer("/choices/0").unwrap_or(&Value::Null);
+            reject_openai_stream_chunk(response, choice)?;
+            reject_openai_refusal(choice.get("message"))?;
+            match choice.get("finish_reason").and_then(Value::as_str) {
+                Some("content_filter") => Err(malformed_response(
+                    "OpenAI response was stopped by content filtering",
+                )),
+                Some("error") => Err(malformed_response(OPENAI_GENERATION_ERROR)),
+                _ => Ok(()),
+            }
+        }
+        Provider::Ollama => validate_ollama_chat_completion(response),
+    }
+}
+
+const OPENAI_GENERATION_ERROR: &str = "OpenAI-compatible provider reported a generation error";
+
+fn openai_finish_reason_is_limit(reason: &str) -> bool {
+    // Mistral distinguishes the model context window from the output token limit.
+    matches!(reason, "length" | "model_length")
+}
+
+pub(crate) fn reject_openai_stream_chunk(
+    response: &Value,
+    choice: &Value,
+) -> Result<(), ProviderError> {
+    if response["object"] == "chat.completion.chunk"
+        || choice.get("delta").is_some_and(|delta| !delta.is_null())
+    {
+        return Err(malformed_response(
+            "OpenAI complete response contains streaming data",
+        ));
+    }
+    Ok(())
+}
+
+fn reject_openai_refusal(message: Option<&Value>) -> Result<(), ProviderError> {
+    let Some(message) = message else {
+        return Ok(());
+    };
+    if message.get("refusal").is_some_and(|refusal| match refusal {
+        Value::String(text) => !text.is_empty(),
+        Value::Null => false,
+        _ => true,
+    }) || message
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|part| part.get("type").and_then(Value::as_str) == Some("refusal"))
+        })
+    {
+        return Err(malformed_response(
+            "OpenAI response contains a model refusal",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_agent_chat_response(
+    provider: Provider,
+    response: &Value,
+) -> Result<ChatResponse, ProviderError> {
+    let response = chat_response_parts(provider, response, false)?;
+    if !response.reached_token_limit && response.text.trim().is_empty() {
+        return Err(ProviderError::EmptyResponse);
+    }
+    Ok(response)
+}
+
+fn chat_response_parts(
+    provider: Provider,
+    response: &Value,
+    allow_ollama_generate: bool,
 ) -> Result<ChatResponse, ProviderError> {
     let reached_token_limit = reached_token_limit(provider, response);
     let text = match provider {
@@ -1451,17 +1706,16 @@ pub fn parse_chat_response_full(
             Some(content) => content_text(content)?.unwrap_or_default(),
             None => String::new(),
         },
-        Provider::Ollama => bounded_model_text(
-            response
-                .pointer("/message/content")
-                .and_then(Value::as_str)
-                .or_else(|| response.get("response").and_then(Value::as_str))
-                .unwrap_or_default(),
-        )?,
+        Provider::Ollama => {
+            let content = response.pointer("/message/content").and_then(Value::as_str);
+            let content = if allow_ollama_generate {
+                content.or_else(|| response.get("response").and_then(Value::as_str))
+            } else {
+                content
+            };
+            bounded_model_text(content.unwrap_or_default())?
+        }
     };
-    if text.trim().is_empty() {
-        return Err(ProviderError::EmptyResponse);
-    }
     if text.len() > MAX_MODEL_TEXT_BYTES {
         return Err(ProviderError::ResponseTooLarge {
             limit: MAX_MODEL_TEXT_BYTES,
@@ -1474,6 +1728,44 @@ pub fn parse_chat_response_full(
     })
 }
 
+const ANTHROPIC_REFUSAL_MESSAGE: &str = "Anthropic response ended with a model refusal";
+
+pub(crate) fn reject_anthropic_refusal_details(
+    details: Option<&Value>,
+) -> Result<(), &'static str> {
+    if details
+        .and_then(|details| details.get("type"))
+        .and_then(Value::as_str)
+        == Some("refusal")
+    {
+        return Err(ANTHROPIC_REFUSAL_MESSAGE);
+    }
+    Ok(())
+}
+
+fn validate_anthropic_chat_completion(response: &Value) -> Result<(), ProviderError> {
+    reject_anthropic_refusal_details(response.get("stop_details")).map_err(malformed_response)?;
+    match response.get("stop_reason").and_then(Value::as_str) {
+        Some("pause_turn") => Err(malformed_response(
+            "Anthropic response paused before the turn completed",
+        )),
+        Some("refusal") => Err(malformed_response(ANTHROPIC_REFUSAL_MESSAGE)),
+        _ => Ok(()),
+    }
+}
+
+fn validate_ollama_chat_completion(response: &Value) -> Result<(), ProviderError> {
+    match response.get("done") {
+        None | Some(Value::Null | Value::Bool(true)) => Ok(()),
+        Some(Value::Bool(false)) => {
+            Err(malformed_response("Ollama response is not marked complete"))
+        }
+        Some(_) => Err(malformed_response(
+            "Ollama response has a non-boolean done field",
+        )),
+    }
+}
+
 /// Decode a provider response only after enforcing the shared encoded-body
 /// ceiling. Kept crate-visible so native-tool parsing uses the identical gate.
 pub(crate) fn decode_response_value(body: &[u8]) -> Result<Value, ProviderError> {
@@ -1484,6 +1776,50 @@ pub(crate) fn decode_response_value(body: &[u8]) -> Result<Value, ProviderError>
     }
     crate::json::from_slice(body)
         .map_err(|error| ProviderError::MalformedResponse(error.to_string()))
+}
+
+pub(crate) fn validate_ollama_tool_call_placement(
+    tool_calls: Option<&Value>,
+) -> Result<(), &'static str> {
+    match tool_calls {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Array(calls)) if calls.is_empty() => Ok(()),
+        _ => Err("Ollama tool_calls must appear inside the message object"),
+    }
+}
+
+pub(crate) fn validate_assistant_role(role: Option<&Value>) -> Result<(), &'static str> {
+    match role {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(role)) if role == "assistant" => Ok(()),
+        _ => Err("response role must be assistant"),
+    }
+}
+
+/// Validate an optional OpenAI response ID against any ID already bound to the stream.
+pub(crate) fn validate_openai_response_id<'a>(
+    value: Option<&'a Value>,
+    bound_id: Option<&str>,
+) -> Result<Option<&'a str>, &'static str> {
+    const MAX_OPENAI_RESPONSE_ID_BYTES: usize = 256;
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let id = value
+        .as_str()
+        .ok_or("OpenAI-compatible response id is not a string")?;
+    match bound_id {
+        Some(bound_id) if id != bound_id => {
+            Err("OpenAI-compatible response id changed within the stream")
+        }
+        None if id.len() > MAX_OPENAI_RESPONSE_ID_BYTES
+            || id.trim().is_empty()
+            || id.chars().any(char::is_control) =>
+        {
+            Err("OpenAI-compatible response id is invalid")
+        }
+        _ => Ok(Some(id)),
+    }
 }
 
 /// Validate the completion envelope used by the high-level Agent path.
@@ -1505,6 +1841,9 @@ pub(crate) fn validate_agent_response_envelope(
 
     match provider {
         Provider::Anthropic => {
+            validate_assistant_role(object.get("role")).map_err(malformed_response)?;
+            reject_anthropic_refusal_details(object.get("stop_details"))
+                .map_err(malformed_response)?;
             let content = object
                 .get("content")
                 .and_then(Value::as_array)
@@ -1538,9 +1877,7 @@ pub(crate) fn validate_agent_response_envelope(
                 Some("pause_turn") => Err(malformed_response(
                     "Anthropic response paused before the turn completed",
                 )),
-                Some("refusal") => Err(malformed_response(
-                    "Anthropic response ended with a model refusal",
-                )),
+                Some("refusal") => Err(malformed_response(ANTHROPIC_REFUSAL_MESSAGE)),
                 Some(_) => Err(malformed_response(
                     "Anthropic response has an unknown stop_reason",
                 )),
@@ -1550,6 +1887,7 @@ pub(crate) fn validate_agent_response_envelope(
             }
         }
         Provider::OpenAiCompatible => {
+            validate_openai_response_id(object.get("id"), None).map_err(malformed_response)?;
             let choices = object
                 .get("choices")
                 .and_then(Value::as_array)
@@ -1562,6 +1900,11 @@ pub(crate) fn validate_agent_response_envelope(
             let choice = choices[0]
                 .as_object()
                 .ok_or_else(|| malformed_response("OpenAI choice is not an object"))?;
+            reject_openai_stream_chunk(response, &choices[0])?;
+            let finish_reason = choice.get("finish_reason").and_then(Value::as_str);
+            if finish_reason == Some("error") {
+                return Err(malformed_response(OPENAI_GENERATION_ERROR));
+            }
             if let Some(index) = choice.get("index") {
                 if index.as_u64() != Some(0) {
                     return Err(malformed_response(
@@ -1571,8 +1914,17 @@ pub(crate) fn validate_agent_response_envelope(
             }
             let message = choice
                 .get("message")
-                .and_then(Value::as_object)
+                .filter(|message| message.is_object())
                 .ok_or_else(|| malformed_response("OpenAI choice has no message object"))?;
+            validate_assistant_role(message.get("role")).map_err(malformed_response)?;
+            if message
+                .get("function_call")
+                .is_some_and(|call| !call.is_null())
+            {
+                return Err(malformed_response(
+                    "OpenAI legacy function_call responses are unsupported by the Agent protocol",
+                ));
+            }
             let has_tool_calls = match message.get("tool_calls") {
                 None | Some(Value::Null) => false,
                 Some(Value::Array(calls)) => !calls.is_empty(),
@@ -1582,21 +1934,13 @@ pub(crate) fn validate_agent_response_envelope(
                     ))
                 }
             };
-            if message.get("refusal").is_some_and(|refusal| match refusal {
-                Value::String(text) => !text.is_empty(),
-                Value::Null => false,
-                _ => true,
-            }) {
-                return Err(malformed_response(
-                    "OpenAI response contains a model refusal",
-                ));
-            }
-            match choice.get("finish_reason").and_then(Value::as_str) {
+            reject_openai_refusal(Some(message))?;
+            match finish_reason {
                 Some("stop") if !has_tool_calls => Ok(()),
                 Some("stop") => Err(malformed_response(
                     "OpenAI response contains tool calls with stop finish_reason",
                 )),
-                Some("length") => Ok(()),
+                Some(reason) if openai_finish_reason_is_limit(reason) => Ok(()),
                 Some("tool_calls") if has_tool_calls => Ok(()),
                 Some("tool_calls") => Err(malformed_response(
                     "OpenAI tool_calls finish has no non-empty tool_calls array",
@@ -1613,13 +1957,23 @@ pub(crate) fn validate_agent_response_envelope(
                 None => Err(malformed_response(
                     "OpenAI response has no string finish_reason",
                 )),
+            }?;
+            match message.get("content") {
+                None | Some(Value::Null | Value::String(_)) => Ok(()),
+                Some(Value::Array(chunks)) => validate_openai_agent_content_chunks(chunks),
+                Some(_) => Err(malformed_response(
+                    "OpenAI message content is neither a string nor an array",
+                )),
             }
         }
         Provider::Ollama => {
-            object
+            validate_ollama_tool_call_placement(object.get("tool_calls"))
+                .map_err(malformed_response)?;
+            let message = object
                 .get("message")
                 .and_then(Value::as_object)
                 .ok_or_else(|| malformed_response("Ollama response has no message object"))?;
+            validate_assistant_role(message.get("role")).map_err(malformed_response)?;
             match object.get("done") {
                 Some(Value::Bool(true)) => {}
                 Some(Value::Bool(false)) => {
@@ -1632,7 +1986,7 @@ pub(crate) fn validate_agent_response_envelope(
                 }
             }
             match object.get("done_reason") {
-                None => Ok(()),
+                None | Some(Value::Null) => Ok(()),
                 Some(Value::String(reason)) if matches!(reason.as_str(), "stop" | "length") => {
                     Ok(())
                 }
@@ -1642,9 +1996,38 @@ pub(crate) fn validate_agent_response_envelope(
                 Some(_) => Err(malformed_response(
                     "Ollama response has a non-string done_reason",
                 )),
+            }?;
+            match message.get("content") {
+                None | Some(Value::Null | Value::String(_)) => Ok(()),
+                Some(_) => Err(malformed_response("message content is not a string")),
             }
         }
     }
+}
+
+fn validate_openai_agent_content_chunks(chunks: &[Value]) -> Result<(), ProviderError> {
+    for chunk in chunks {
+        match chunk.get("type").and_then(Value::as_str) {
+            Some("text") if !chunk.get("text").is_some_and(Value::is_string) => {
+                return Err(malformed_response(
+                    "OpenAI-compatible text chunk has no string text",
+                ));
+            }
+            Some("thinking")
+                if !chunk.get("thinking").is_some_and(Value::is_array)
+                    || chunk
+                        .get("closed")
+                        .is_some_and(|closed| !closed.is_boolean()) =>
+            {
+                return Err(malformed_response(
+                    "OpenAI-compatible thinking chunk is malformed",
+                ));
+            }
+            // Untyped and provider-specific parts retain their existing handling.
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Reject an explicitly incomplete, filtered, refused, or unknown completion
@@ -1663,6 +2046,8 @@ pub(crate) fn validate_tool_response_completion(
     }
     match provider {
         Provider::Anthropic => {
+            reject_anthropic_refusal_details(response.get("stop_details"))
+                .map_err(malformed_response)?;
             let has_tool_use = response
                 .get("content")
                 .and_then(Value::as_array)
@@ -1714,6 +2099,8 @@ pub(crate) fn validate_tool_response_completion(
             }
         }
         Provider::OpenAiCompatible => {
+            let choice = response.pointer("/choices/0").unwrap_or(&Value::Null);
+            reject_openai_stream_chunk(response, choice)?;
             if let Some(Value::Array(choices)) = response.get("choices") {
                 if choices.len() > 1 {
                     return Err(malformed_response(
@@ -1731,18 +2118,7 @@ pub(crate) fn validate_tool_response_completion(
                     }
                 }
             }
-            if response
-                .pointer("/choices/0/message/refusal")
-                .is_some_and(|refusal| match refusal {
-                    Value::String(text) => !text.is_empty(),
-                    Value::Null => false,
-                    _ => true,
-                })
-            {
-                return Err(malformed_response(
-                    "OpenAI response contains a model refusal",
-                ));
-            }
+            reject_openai_refusal(choice.get("message"))?;
             let has_tool_calls = response
                 .pointer("/choices/0/message/tool_calls")
                 .and_then(Value::as_array)
@@ -1753,7 +2129,7 @@ pub(crate) fn validate_tool_response_completion(
                 Some(Value::String(reason)) if reason == "stop" => Err(malformed_response(
                     "OpenAI response contains tool calls with stop finish_reason",
                 )),
-                Some(Value::String(reason)) if reason == "length" => Ok(()),
+                Some(Value::String(reason)) if openai_finish_reason_is_limit(reason) => Ok(()),
                 // Missing calls remain a harmless `NoToolCall` on this sparse
                 // compatibility API; the strict Agent envelope rejects them.
                 Some(Value::String(reason)) if reason == "tool_calls" => Ok(()),
@@ -1766,6 +2142,9 @@ pub(crate) fn validate_tool_response_completion(
                 Some(Value::String(reason)) if reason == "content_filter" => Err(
                     malformed_response("OpenAI response was stopped by content filtering"),
                 ),
+                Some(Value::String(reason)) if reason == "error" => {
+                    Err(malformed_response(OPENAI_GENERATION_ERROR))
+                }
                 Some(Value::String(_)) => Err(malformed_response(
                     "OpenAI response has an unknown finish_reason",
                 )),
@@ -1775,17 +2154,7 @@ pub(crate) fn validate_tool_response_completion(
             }
         }
         Provider::Ollama => {
-            match response.get("done") {
-                None | Some(Value::Null) | Some(Value::Bool(true)) => {}
-                Some(Value::Bool(false)) => {
-                    return Err(malformed_response("Ollama response is not marked complete"))
-                }
-                Some(_) => {
-                    return Err(malformed_response(
-                        "Ollama response has a non-boolean done field",
-                    ))
-                }
-            }
+            validate_ollama_chat_completion(response)?;
             match response.get("done_reason") {
                 None | Some(Value::Null) => Ok(()),
                 Some(Value::String(reason)) if matches!(reason.as_str(), "stop" | "length") => {
@@ -1802,10 +2171,12 @@ pub(crate) fn validate_tool_response_completion(
     }
 }
 
-fn reject_provider_error_field(
+pub(crate) fn reject_provider_error_field(
     object: &serde_json::Map<String, Value>,
 ) -> Result<(), ProviderError> {
-    if object.get("error").is_some_and(|error| !error.is_null()) {
+    if object.get("error").is_some_and(|error| !error.is_null())
+        || object.get("type").is_some_and(|kind| kind == "error")
+    {
         return Err(malformed_response(
             "provider returned an error instead of a completion",
         ));
@@ -1828,12 +2199,10 @@ pub(crate) fn reached_token_limit(provider: Provider, response: &Value) -> bool 
                 Some("max_tokens" | "model_context_window_exceeded")
             )
         }
-        Provider::OpenAiCompatible => {
-            response
-                .pointer("/choices/0/finish_reason")
-                .and_then(Value::as_str)
-                == Some("length")
-        }
+        Provider::OpenAiCompatible => response
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+            .is_some_and(openai_finish_reason_is_limit),
         Provider::Ollama => response.get("done_reason").and_then(Value::as_str) == Some("length"),
     }
 }
@@ -1871,6 +2240,8 @@ pub(crate) fn content_text(value: &Value) -> Result<Option<String>, ProviderErro
             join_model_text(
                 parts
                     .iter()
+                    // A thinking chunk stays opaque even when it has a text-shaped field.
+                    .filter(|part| part.get("type").and_then(Value::as_str) != Some("thinking"))
                     .filter_map(|part| part.get("text").and_then(Value::as_str)),
             )
             .map(Some)
@@ -1974,6 +2345,53 @@ mod tests {
         let body: Value = serde_json::from_str(&ollama.body).unwrap();
         assert_eq!(body["stream"], false);
         assert_eq!(body["options"]["num_predict"], 512);
+    }
+
+    #[test]
+    fn borrowed_request_serialization_matches_json_map_order_and_values() {
+        let system = "system\nwith \"quotes\"";
+        let history = [user("路径🦀\\"), assistant("line\n\0")];
+        let extra = [
+            ("z_metadata", json!({"z": "text", "a": 1})),
+            ("a_metadata", json!([true, null])),
+        ];
+        for provider in [
+            Provider::Anthropic,
+            Provider::OpenAiCompatible,
+            Provider::Ollama,
+        ] {
+            let mut config = config(provider);
+            config.temperature = Some(0.3);
+            let mut messages = vec![
+                json!({"role": "user", "content": history[0].text}),
+                json!({"role": "assistant", "content": history[1].text}),
+            ];
+            if provider != Provider::Anthropic {
+                messages.insert(0, json!({"role": "system", "content": system}));
+            }
+            let mut expected = match provider {
+                Provider::Anthropic => json!({
+                    "model": config.model, "max_tokens": config.max_tokens, "messages": messages,
+                    "system": system, "temperature": config.temperature.unwrap(), "stream": true,
+                }),
+                Provider::OpenAiCompatible => json!({
+                    "model": config.model, "max_tokens": config.max_tokens, "messages": messages,
+                    "temperature": config.temperature.unwrap(), "stream": true,
+                    "stream_options": {"include_usage": true},
+                }),
+                Provider::Ollama => json!({
+                    "model": config.model, "messages": messages, "stream": true,
+                    "options": {"num_predict": config.max_tokens, "temperature": config.temperature.unwrap()},
+                }),
+            };
+            for (key, value) in &extra {
+                expected[*key] = value.clone();
+            }
+            let request = build_request_with(&config, Some(system), &history, true, &extra)
+                .unwrap()
+                .request;
+            assert_eq!(request.body, expected.to_string(), "{provider:?}");
+        }
     }
 
     #[test]
@@ -2100,6 +2518,7 @@ mod tests {
             "https://user:secret@example.test/v1",
             "https://example.test:0/v1",
             "https://2130706433/v1",
+            "https://0x/v1",
         ] {
             let mut request = valid();
             request.url = invalid_url.into();
@@ -2370,6 +2789,9 @@ mod tests {
             "https://.",
             "https://2130706433",
             "https://0x7f000001",
+            "https://0x",
+            "https://0X",
+            "https://example.0x",
             "https://127.1",
             "https://999.1.1.1",
             "https://例子.example",
@@ -2393,6 +2815,8 @@ mod tests {
 
         for valid in [
             "https://api-1.example/v1",
+            "https://0x-example.invalid/v1",
+            "https://example.0xg/v1",
             "https://xn--bcher-kva.example/v1",
             "https://127.0.0.1/v1",
             "https://[2001:db8::1]/v1",
@@ -2544,6 +2968,21 @@ mod tests {
     }
 
     #[test]
+    fn assistant_only_history_retains_the_newest_turn_after_bounding() {
+        let history: Vec<_> = (0..=MAX_REQUEST_HISTORY_TURNS)
+            .map(|index| assistant(&format!("turn {index}")))
+            .collect();
+        let prepared = bound_history_with_report(&history);
+        assert_eq!(prepared.messages, history[history.len() - 1..]);
+        assert_eq!(prepared.report.omitted_history_turns, history.len() - 1);
+        assert_eq!(prepared.report.sent_history_turns, 1);
+        assert_eq!(
+            prepared.report.sent_history_json_bytes,
+            history_turn_wire_bytes(Role::Assistant, &history.last().unwrap().text),
+        );
+    }
+
+    #[test]
     fn oversized_single_turn_is_elided_but_not_reported_as_omitted() {
         let oversized = "界".repeat(MAX_REQUEST_TURN_BYTES / "界".len() + 1);
         for provider in [
@@ -2605,13 +3044,67 @@ mod tests {
     }
 
     #[test]
+    fn prepared_history_debug_reports_counts_without_message_text() {
+        let history = [
+            user("private_diagnostic_fixture 🙂"),
+            assistant("private_reply_fixture"),
+        ];
+        let prepared = bound_history_with_report(&history);
+        for debug in [format!("{prepared:?}"), format!("{prepared:#?}")] {
+            assert!(!debug.contains("private_diagnostic_fixture"));
+            assert!(!debug.contains("private_reply_fixture"));
+            assert!(debug.contains("message_count: 2"));
+            assert!(debug.contains("sent_history_text_bytes: 52"));
+        }
+        assert_eq!(prepared.messages, history);
+    }
+
+    #[test]
+    fn prepared_history_reuses_owned_text_that_fits() {
+        let history = [user("fixture")];
+        let allocation = std::cell::Cell::new(std::ptr::null());
+        let prepared = bound_history_prepared_with_report(&history, |_| {
+            let prepared = "prepared text with \"quotes\" and 编译\n".repeat(100);
+            allocation.set(prepared.as_ptr());
+            prepared
+        });
+        let sent = &prepared.messages[0].text;
+        assert_eq!(sent.as_ptr(), allocation.get());
+        assert_eq!(prepared.report.sent_history_text_bytes, sent.len());
+        assert_eq!(
+            prepared.report.sent_history_json_bytes,
+            serde_json::to_string(&json!({"role": "user", "content": sent}))
+                .unwrap()
+                .len(),
+        );
+        assert_eq!(prepared.report.changed_history_turns, 1);
+        assert_eq!(prepared.report.elided_history_turns, 0);
+    }
+
+    #[test]
+    fn prepared_history_releases_excess_capacity_after_preparation() {
+        let history = [user("fixture")];
+        let prepared = bound_history_prepared_with_report(&history, |_| {
+            let mut text = String::with_capacity(MAX_REQUEST_HISTORY_BYTES * 4);
+            text.push_str("short prepared text");
+            text
+        });
+        let sent = &prepared.messages[0].text;
+        assert_eq!(sent, "short prepared text");
+        assert!(sent.capacity() <= sent.len() * 2);
+        assert_eq!(prepared.report.elided_history_turns, 0);
+    }
+
+    #[test]
     fn history_json_budget_uses_an_exact_serde_compatible_oracle() {
+        let ascii = String::from_utf8((0..=0x7f).collect()).unwrap();
         for role in [Role::User, Role::Assistant] {
             for text in [
                 "plain",
                 "quote \" and slash \\",
                 "line\nnull\0tab\t",
-                "编译🙂",
+                "编译🙂\u{0085}\u{2028}\u{2029}",
+                ascii.as_str(),
             ] {
                 let expected = serde_json::to_string(&json!({
                     "role": role.as_str(),
@@ -2642,6 +3135,45 @@ mod tests {
             .join(",")
             .len();
         assert_eq!(prepared.report.sent_history_json_bytes, actual);
+    }
+
+    #[test]
+    fn json_string_budget_measures_small_samples_across_the_elision_marker() {
+        for input in [
+            format!("{}语🙂{}", "\0".repeat(40), "z".repeat(30)),
+            format!("{}🙂语{}", "z".repeat(30), "\"\0\n".repeat(14)),
+            format!(
+                "{}{}{}",
+                "头🙂".repeat(5),
+                "\0\"\n".repeat(8),
+                "尾🙂".repeat(5)
+            ),
+        ] {
+            let wire_limit = serde_json::to_string(&input).unwrap().len() - 2;
+            for raw_limit in [
+                0,
+                10,
+                ELISION_MARKER.len() + 16,
+                input.len() - 1,
+                input.len(),
+            ] {
+                for content_limit in 0..=wire_limit {
+                    let (sample, elided, json_bytes) =
+                        bound_json_string(&input, raw_limit, content_limit);
+                    let (expected_limit, expected, expected_bytes) = (0..=raw_limit)
+                        .rev()
+                        .find_map(|limit| {
+                            let candidate = elide_middle(&input, limit);
+                            let bytes = serde_json::to_string(&candidate).unwrap().len() - 2;
+                            (bytes <= content_limit).then_some((limit, candidate, bytes))
+                        })
+                        .unwrap();
+                    assert_eq!(sample, expected, "raw {raw_limit}, encoded {content_limit}");
+                    assert_eq!(elided, expected_limit < input.len());
+                    assert_eq!(json_bytes, expected_bytes);
+                }
+            }
+        }
     }
 
     #[test]
@@ -2946,6 +3478,412 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_chat_rejects_explicit_provider_errors_even_with_text() {
+        for (provider, mut body) in [
+            (
+                Provider::Anthropic,
+                json!({"content": [{"type": "text", "text": "preview"}]}),
+            ),
+            (
+                Provider::OpenAiCompatible,
+                json!({"choices": [{"message": {"content": "preview"}}]}),
+            ),
+            (Provider::Ollama, json!({"response": "preview"})),
+        ] {
+            body["error"] = Value::Null;
+            assert_eq!(
+                parse_chat_response_full_bytes(provider, body.to_string().as_bytes())
+                    .unwrap()
+                    .text,
+                "preview"
+            );
+            body["error"] = json!({"message": "PASSWORD=synthetic-provider-detail"});
+            assert!(matches!(
+                parse_chat_response_full_bytes(provider, body.to_string().as_bytes()),
+                Err(ProviderError::MalformedResponse(message))
+                    if message == "provider returned an error instead of a completion"
+            ));
+            body["type"] = json!("error");
+            body["error"] = Value::Null;
+            assert!(matches!(
+                parse_chat_response_full_bytes(provider, body.to_string().as_bytes()),
+                Err(ProviderError::MalformedResponse(message))
+                    if message == "provider returned an error instead of a completion"
+            ));
+        }
+    }
+
+    #[test]
+    fn ordinary_openai_chat_rejects_explicit_filtering_refusal_and_stream_chunks() {
+        let original =
+            json!({"choices": [{"message": {"content": "preview"}, "finish_reason": "stop"}]});
+        for (pointer, value) in [
+            ("/choices/0/finish_reason", json!("content_filter")),
+            ("/choices/0/message/refusal", json!("synthetic refusal")),
+            ("/choices/0/message/refusal", json!(false)),
+            ("/choices/0/delta", json!({"refusal": "synthetic refusal"})),
+            ("/object", json!("chat.completion.chunk")),
+        ] {
+            let mut response = original.clone();
+            response["object"] = Value::Null;
+            response["choices"][0]["delta"] = Value::Null;
+            response["choices"][0]["message"]["refusal"] = Value::Null;
+            *response.pointer_mut(pointer).unwrap() = value;
+            let bytes = serde_json::to_vec(&response).unwrap();
+            assert!(
+                matches!(
+                    parse_chat_response_full_bytes(Provider::OpenAiCompatible, &bytes),
+                    Err(ProviderError::MalformedResponse(_))
+                ),
+                "{pointer}"
+            );
+            assert!(
+                matches!(
+                    crate::response::AgentResponse::parse_bytes(
+                        Provider::OpenAiCompatible,
+                        AgentProtocol::Text,
+                        &bytes,
+                    ),
+                    Err(ProviderError::MalformedResponse(_))
+                ),
+                "{pointer}"
+            );
+            assert!(
+                matches!(
+                    crate::tools::parse_tool_response(Provider::OpenAiCompatible, &response),
+                    Err(ProviderError::MalformedResponse(_))
+                ),
+                "{pointer}"
+            );
+        }
+
+        let mut response = original;
+        response["choices"][0]["message"]["refusal"] = json!("");
+        for reason in [
+            Value::Null,
+            json!("stop"),
+            json!("server_eos"),
+            json!("length"),
+        ] {
+            response["choices"][0]["finish_reason"] = reason.clone();
+            let parsed = parse_chat_response_full(Provider::OpenAiCompatible, &response).unwrap();
+            assert_eq!(parsed.text, "preview");
+            assert_eq!(parsed.reached_token_limit, reason == "length");
+        }
+    }
+
+    #[test]
+    fn complete_openai_responses_reject_multipart_refusal() {
+        let provider = Provider::OpenAiCompatible;
+        let text = r#"{"action":"say","message":"ready"}"#;
+        for (protocol, message, reason) in [
+            (
+                AgentProtocol::Text,
+                json!({"content":[{"type":"text","text":text}]}),
+                "stop",
+            ),
+            (
+                AgentProtocol::NativeTools,
+                json!({"content":[], "tool_calls":[{"type":"function","id":"fixture",
+                    "function":{"name":"say","arguments":r#"{"message":"ready"}"#}
+                }]}),
+                "tool_calls",
+            ),
+        ] {
+            for (part, refusal, refused) in [
+                (None, None, false),
+                (None, Some(Value::Null), false),
+                (
+                    Some(json!({"type":"reference","reference_ids":[1]})),
+                    Some(json!("")),
+                    false,
+                ),
+                (None, Some(json!("separate synthetic refusal")), true),
+                (
+                    Some(json!({"type":"refusal","refusal":"synthetic refusal detail"})),
+                    Some(Value::Null),
+                    true,
+                ),
+                (Some(json!({"type":"refusal"})), Some(json!("")), true),
+            ] {
+                let mut message = message.clone();
+                if let Some(part) = part {
+                    message["content"].as_array_mut().unwrap().push(part);
+                }
+                if let Some(refusal) = refusal {
+                    message["refusal"] = refusal;
+                }
+                let response = json!({"object":"chat.completion",
+                    "choices":[{"message":message, "finish_reason":reason}]});
+                let encoded = response.to_string();
+                let agent =
+                    crate::AgentResponse::parse_bytes(provider, protocol, encoded.as_bytes());
+                let ordinary = match protocol {
+                    AgentProtocol::Text => {
+                        parse_chat_response_full_bytes(provider, encoded.as_bytes()).map(|r| r.text)
+                    }
+                    AgentProtocol::NativeTools => {
+                        crate::tools::parse_tool_response_bytes(provider, encoded.as_bytes())
+                            .map(|r| r.text)
+                    }
+                };
+                if refused {
+                    let error = malformed_response("OpenAI response contains a model refusal");
+                    assert_eq!(agent, Err(error.clone()), "{protocol:?}, {response}");
+                    assert_eq!(ordinary, Err(error), "{protocol:?}, {response}");
+                } else {
+                    let text = if protocol == AgentProtocol::Text {
+                        text
+                    } else {
+                        ""
+                    };
+                    assert_eq!(ordinary.as_deref(), Ok(text), "{protocol:?}, {response}");
+                    assert_eq!(
+                        agent.unwrap().to_action(),
+                        Ok(crate::session::ParsedAction::Say {
+                            thought: None,
+                            message: "ready".into(),
+                        })
+                    );
+                }
+            }
+        }
+    }
+
+    fn openai_completion_with_content_parts(protocol: AgentProtocol, parts: Vec<Value>) -> Value {
+        let mut message = json!({"role":"assistant", "content":parts});
+        let reason = match protocol {
+            AgentProtocol::Text => "stop",
+            AgentProtocol::NativeTools => {
+                message["tool_calls"] = json!([{"type":"function","id":"fixture",
+                    "function":{"name":"say","arguments":r#"{"message":"ready"}"#}
+                }]);
+                "tool_calls"
+            }
+        };
+        json!({"object":"chat.completion","choices":[{"message":message,"finish_reason":reason}]})
+    }
+
+    #[test]
+    fn complete_openai_compatible_generation_error_is_terminal() {
+        let provider = Provider::OpenAiCompatible;
+        let text = r#"{"action":"say","message":"fixture draft"}"#;
+        let expected = malformed_response("OpenAI-compatible provider reported a generation error");
+        for protocol in [AgentProtocol::Text, AgentProtocol::NativeTools] {
+            let mut response = openai_completion_with_content_parts(
+                protocol,
+                vec![json!({"type":"text","text":text})],
+            );
+            response["choices"][0]["finish_reason"] = json!("error");
+            let encoded = response.to_string();
+            assert_eq!(
+                parse_chat_response_full_bytes(provider, encoded.as_bytes()),
+                Err(expected.clone()),
+            );
+            assert_eq!(
+                crate::AgentResponse::parse_bytes(provider, protocol, encoded.as_bytes()),
+                Err(expected.clone()),
+            );
+            assert_eq!(
+                crate::tools::parse_tool_response_bytes(provider, encoded.as_bytes()),
+                Err(expected.clone()),
+            );
+            let error_only = json!({"object":"chat.completion",
+                "choices":[{"index":0,"finish_reason":"error"}]});
+            assert_eq!(
+                crate::AgentResponse::parse_value(provider, protocol, &error_only),
+                Err(expected.clone()),
+            );
+            response["choices"][0]["finish_reason"] = json!("custom_gateway_eos");
+            let ordinary = parse_chat_response_full(provider, &response).unwrap();
+            assert_eq!(ordinary.text, text);
+            assert!(!ordinary.reached_token_limit);
+        }
+    }
+
+    #[test]
+    fn complete_openai_compatible_model_length_is_truncated() {
+        let provider = Provider::OpenAiCompatible;
+        let text = r#"{"action":"say","message":"fixture draft"}"#;
+        let usage = Usage {
+            input_tokens: Some(5),
+            output_tokens: Some(7),
+        };
+        for protocol in [AgentProtocol::Text, AgentProtocol::NativeTools] {
+            let mut response = openai_completion_with_content_parts(
+                protocol,
+                vec![json!({"type":"text","text":text})],
+            );
+            response["usage"] = json!({"prompt_tokens":5,"completion_tokens":7});
+            response["choices"][0]["finish_reason"] = json!("model_length");
+            if protocol == AgentProtocol::NativeTools {
+                response["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] =
+                    json!(r#"{"message":"#);
+            }
+            let encoded = response.to_string();
+            let ordinary = parse_chat_response_full_bytes(provider, encoded.as_bytes()).unwrap();
+            assert_eq!(ordinary.text, text);
+            assert!(ordinary.reached_token_limit);
+            assert_eq!(ordinary.usage, Some(usage));
+
+            let parsed =
+                crate::AgentResponse::parse_bytes(provider, protocol, encoded.as_bytes()).unwrap();
+            assert_eq!(parsed.text(), text);
+            assert!(parsed.reached_token_limit());
+            assert_eq!(parsed.usage(), Some(usage));
+            assert_eq!(
+                parsed.to_action(),
+                Err(crate::session::ParseError::TruncatedResponse)
+            );
+            if let crate::AgentResponse::NativeTools(reply) = parsed {
+                assert!(reply.calls.is_empty());
+                let raw =
+                    crate::tools::parse_tool_response_bytes(provider, encoded.as_bytes()).unwrap();
+                assert!(raw.reached_token_limit);
+                assert_eq!(raw.calls[0].arguments, r#"{"message":"#);
+                assert_eq!(
+                    raw.to_action(),
+                    Err(crate::session::ParseError::TruncatedResponse)
+                );
+
+                let limit = crate::tools::MAX_TOOL_ARGUMENTS_BYTES;
+                let arguments = &mut response["choices"][0]["message"]["tool_calls"][0]["function"]
+                    ["arguments"];
+                *arguments = json!("x".repeat(limit));
+                assert!(matches!(
+                    crate::AgentResponse::parse_value(provider, protocol, &response),
+                    Ok(crate::AgentResponse::NativeTools(reply)) if reply.calls.is_empty()
+                ));
+                response["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] =
+                    json!("x".repeat(limit + 1));
+                assert_eq!(
+                    crate::AgentResponse::parse_value(provider, protocol, &response),
+                    Err(ProviderError::ResponseTooLarge { limit }),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn complete_openai_agent_validates_typed_content_chunks() {
+        let provider = Provider::OpenAiCompatible;
+        let action = r#"{"action":"say","message":"ready"}"#;
+        for protocol in [AgentProtocol::Text, AgentProtocol::NativeTools] {
+            for (chunk, diagnostic) in [
+                (
+                    json!({"type":"text"}),
+                    "OpenAI-compatible text chunk has no string text",
+                ),
+                (
+                    json!({"type":"text","text":null}),
+                    "OpenAI-compatible text chunk has no string text",
+                ),
+                (
+                    json!({"type":"text","text":false}),
+                    "OpenAI-compatible text chunk has no string text",
+                ),
+                (
+                    json!({"type":"thinking"}),
+                    "OpenAI-compatible thinking chunk is malformed",
+                ),
+                (
+                    json!({"type":"thinking","thinking":false}),
+                    "OpenAI-compatible thinking chunk is malformed",
+                ),
+                (
+                    json!({"type":"thinking","thinking":[],"closed":123}),
+                    "OpenAI-compatible thinking chunk is malformed",
+                ),
+            ] {
+                let mut parts = vec![chunk];
+                if protocol == AgentProtocol::Text {
+                    parts.push(json!({"type":"text","text":action}));
+                }
+                let response = openai_completion_with_content_parts(protocol, parts);
+                let encoded = response.to_string();
+                assert_eq!(
+                    crate::AgentResponse::parse_bytes(provider, protocol, encoded.as_bytes()),
+                    Err(malformed_response(diagnostic)),
+                    "{protocol:?}, {response}",
+                );
+                match protocol {
+                    AgentProtocol::Text => assert_eq!(
+                        parse_chat_response_full_bytes(provider, encoded.as_bytes())
+                            .unwrap()
+                            .text,
+                        action
+                    ),
+                    AgentProtocol::NativeTools => assert!(crate::tools::parse_tool_response_bytes(
+                        provider,
+                        encoded.as_bytes()
+                    )
+                    .unwrap()
+                    .to_action()
+                    .is_ok()),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn complete_openai_agent_excludes_typed_thinking_text() {
+        let provider = Provider::OpenAiCompatible;
+        let thinking = json!({"type":"thinking", "closed":true, "thinking":[
+            {"type":"text","text":"nested fixture reasoning"}
+        ], "text":r#"{"action":"say","message":"fixture reasoning"}"#});
+        for (protocol, visible, thought) in [
+            (
+                AgentProtocol::Text,
+                r#"{"action":"say","message":"ready"}"#,
+                None,
+            ),
+            (
+                AgentProtocol::NativeTools,
+                "visible preamble",
+                Some("visible preamble".into()),
+            ),
+        ] {
+            let response = openai_completion_with_content_parts(
+                protocol,
+                vec![
+                    thinking.clone(),
+                    json!({"type":"reference","reference_ids":[1]}),
+                    json!({"text":visible}),
+                ],
+            );
+            let encoded = response.to_string();
+            let agent =
+                crate::AgentResponse::parse_bytes(provider, protocol, encoded.as_bytes()).unwrap();
+            assert_eq!(agent.text(), visible, "{protocol:?}");
+            assert_eq!(
+                agent.to_action(),
+                Ok(crate::session::ParsedAction::Say {
+                    thought,
+                    message: "ready".into()
+                })
+            );
+            let ordinary_text = match protocol {
+                AgentProtocol::Text => {
+                    parse_chat_response_full_bytes(provider, encoded.as_bytes())
+                        .unwrap()
+                        .text
+                }
+                AgentProtocol::NativeTools => {
+                    crate::tools::parse_tool_response_bytes(provider, encoded.as_bytes())
+                        .unwrap()
+                        .text
+                }
+            };
+            assert_eq!(ordinary_text, visible);
+        }
+        let no_answer = openai_completion_with_content_parts(AgentProtocol::Text, vec![thinking]);
+        assert_eq!(
+            crate::AgentResponse::parse_value(provider, AgentProtocol::Text, &no_answer),
+            Err(ProviderError::EmptyResponse)
+        );
+    }
+
+    #[test]
     fn temperature_is_optional_and_provider_shaped() {
         let history = [user("hi")];
         let mut with_temperature = config(Provider::Anthropic);
@@ -3024,6 +3962,158 @@ mod tests {
             parse_chat_response(Provider::Anthropic, &empty),
             Err(ProviderError::EmptyResponse)
         ));
+    }
+
+    #[test]
+    fn ordinary_anthropic_chat_rejects_explicit_failure_status() {
+        let provider = Provider::Anthropic;
+        let body = json!({"content": [{"type": "text", "text": "visible text"}]});
+        let mut failed = body.clone();
+        failed["type"] = json!("error");
+        assert!(matches!(
+            parse_chat_response_full_bytes(provider, failed.to_string().as_bytes()),
+            Err(ProviderError::MalformedResponse(_))
+        ));
+
+        for (reason, diagnostic) in [("refusal", "refusal"), ("pause_turn", "paused")] {
+            let mut response = body.clone();
+            response["stop_reason"] = json!(reason);
+            let result = parse_chat_response_full_bytes(provider, response.to_string().as_bytes());
+            assert!(
+                matches!(&result, Err(ProviderError::MalformedResponse(message)) if message.contains(diagnostic)),
+                "{reason}: {result:?}",
+            );
+        }
+
+        for (reason, limited) in [
+            (None, false),
+            (Some(Value::Null), false),
+            (Some(json!("end_turn")), false),
+            (Some(json!("custom_stop")), false),
+            (Some(json!("max_tokens")), true),
+            (Some(json!("model_context_window_exceeded")), true),
+        ] {
+            let mut response = body.clone();
+            if let Some(reason) = reason {
+                response["stop_reason"] = reason;
+            }
+            let parsed =
+                parse_chat_response_full_bytes(provider, response.to_string().as_bytes()).unwrap();
+            assert_eq!(parsed.text, "visible text");
+            assert_eq!(parsed.reached_token_limit, limited);
+        }
+    }
+
+    #[test]
+    fn anthropic_complete_paths_reject_structured_refusal() {
+        use crate::{AgentProtocol, AgentResponse};
+
+        let provider = Provider::Anthropic;
+        let action = r#"{"action":"say","message":"ready"}"#;
+        for (protocol, mut response) in [
+            (
+                AgentProtocol::Text,
+                json!({"stop_reason":"end_turn", "content":[{"type":"text", "text":action}]}),
+            ),
+            (
+                AgentProtocol::NativeTools,
+                json!({"stop_reason":"tool_use", "content":[
+                    {"type":"tool_use", "name":"say", "id":"fixture", "input":{"message":"ready"}}
+                ]}),
+            ),
+        ] {
+            for (details, refused) in [
+                (None, false),
+                (Some(Value::Null), false),
+                (Some(json!(false)), false),
+                (Some(json!({"type":"future_metadata"})), false),
+                (
+                    Some(json!({"type":"refusal", "explanation":"synthetic refusal detail"})),
+                    true,
+                ),
+            ] {
+                if let Some(details) = details {
+                    response["stop_details"] = details;
+                }
+                let encoded = response.to_string();
+                let agent = AgentResponse::parse_bytes(provider, protocol, encoded.as_bytes());
+                let ordinary = match protocol {
+                    AgentProtocol::Text => {
+                        parse_chat_response_full_bytes(provider, encoded.as_bytes()).map(|r| r.text)
+                    }
+                    AgentProtocol::NativeTools => {
+                        crate::tools::parse_tool_response_bytes(provider, encoded.as_bytes())
+                            .map(|r| r.text)
+                    }
+                };
+                if refused {
+                    let error = ProviderError::MalformedResponse(
+                        "Anthropic response ended with a model refusal".into(),
+                    );
+                    assert_eq!(agent, Err(error.clone()), "{protocol:?}");
+                    assert_eq!(ordinary, Err(error), "{protocol:?}");
+                } else {
+                    assert!(ordinary.is_ok(), "{protocol:?}, {response}");
+                    assert_eq!(
+                        agent.unwrap().to_action(),
+                        Ok(crate::session::ParsedAction::Say {
+                            thought: None,
+                            message: "ready".into(),
+                        })
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_ollama_chat_validates_complete_done_field() {
+        let provider = Provider::Ollama;
+        for mut response in [
+            json!({"message": {"content": "visible text"}}),
+            json!({"response": "visible text"}),
+        ] {
+            for (done, diagnostic) in [
+                (json!(false), "Ollama response is not marked complete"),
+                (
+                    json!("false"),
+                    "Ollama response has a non-boolean done field",
+                ),
+                (
+                    json!("true"),
+                    "Ollama response has a non-boolean done field",
+                ),
+                (json!(0), "Ollama response has a non-boolean done field"),
+                (json!({}), "Ollama response has a non-boolean done field"),
+                (json!([]), "Ollama response has a non-boolean done field"),
+            ] {
+                response["done"] = done;
+                let encoded = response.to_string();
+                assert_eq!(
+                    parse_chat_response_full_bytes(provider, encoded.as_bytes()),
+                    Err(malformed_response(diagnostic)),
+                    "{response}",
+                );
+                assert_eq!(
+                    crate::tools::parse_tool_response_bytes(provider, encoded.as_bytes()),
+                    Err(malformed_response(diagnostic)),
+                    "{response}",
+                );
+            }
+        }
+        for response in [
+            json!({"message": {"content": "visible text"}}),
+            json!({"message": {"content": "visible text"}, "done": null}),
+            json!({"message": {"content": "visible text"}, "done": true}),
+            json!({"message": {"content": "visible text"}, "done": true, "done_reason": "custom_stop"}),
+            json!({"response": "visible text"}),
+            json!({"response": "visible text", "done": null}),
+            json!({"response": "visible text", "done": true, "done_reason": "custom_stop"}),
+        ] {
+            let parsed =
+                parse_chat_response_full_bytes(provider, response.to_string().as_bytes()).unwrap();
+            assert_eq!(parsed.text, "visible text");
+        }
     }
 
     #[test]
@@ -3122,6 +4212,87 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_structured_chat_preserves_blank_generation_limits() {
+        let whitespace = "\u{2003}\t";
+        let cases = [
+            (
+                Provider::Anthropic,
+                json!({
+                    "content": [{"type": "thinking", "thinking": "private reasoning"}],
+                    "stop_reason": "max_tokens",
+                    "usage": {"input_tokens": 7, "output_tokens": 9},
+                }),
+                "/stop_reason",
+                "end_turn",
+                "",
+            ),
+            (
+                Provider::OpenAiCompatible,
+                json!({
+                    "choices": [{"message": {"content": null}, "finish_reason": "length"}],
+                    "usage": {"prompt_tokens": 7, "completion_tokens": 9},
+                }),
+                "/choices/0/finish_reason",
+                "stop",
+                "",
+            ),
+            (
+                Provider::Ollama,
+                json!({
+                    "message": {"content": whitespace},
+                    "done": true,
+                    "done_reason": "length",
+                    "prompt_eval_count": 7,
+                    "eval_count": 9,
+                }),
+                "/done_reason",
+                "stop",
+                whitespace,
+            ),
+        ];
+
+        for (provider, mut response, reason_path, normal_reason, expected_text) in cases {
+            let encoded = response.to_string();
+            let expected = ChatResponse {
+                text: expected_text.into(),
+                reached_token_limit: true,
+                usage: Some(Usage {
+                    input_tokens: Some(7),
+                    output_tokens: Some(9),
+                }),
+            };
+            assert_eq!(
+                parse_chat_response_full(provider, &response),
+                Ok(expected.clone()),
+                "{provider:?}"
+            );
+            assert_eq!(
+                parse_chat_response_full_bytes(provider, encoded.as_bytes()),
+                Ok(expected),
+                "{provider:?}"
+            );
+            assert_eq!(
+                parse_chat_response(provider, &response),
+                Err(ProviderError::EmptyResponse),
+                "{provider:?}"
+            );
+            assert_eq!(
+                parse_chat_response_bytes(provider, encoded.as_bytes()),
+                Err(ProviderError::EmptyResponse),
+                "{provider:?}"
+            );
+
+            *response.pointer_mut(reason_path).unwrap() = json!(normal_reason);
+            let encoded = response.to_string();
+            assert_eq!(
+                parse_chat_response_full_bytes(provider, encoded.as_bytes()),
+                Err(ProviderError::EmptyResponse),
+                "{provider:?}"
+            );
+        }
+    }
+
+    #[test]
     fn history_bounding_prepare_hook_runs_before_the_byte_budget() {
         // The hook's output, not the raw text, must be what the budget
         // measures: a hook that shrinks an oversized turn keeps it intact.
@@ -3134,5 +4305,37 @@ mod tests {
             text.replace("secret", "[redacted]")
         });
         assert_eq!(retained[0].text, "[redacted]");
+    }
+
+    #[test]
+    fn internal_history_preparation_skips_a_candidate_that_cannot_fit_even_if_empty() {
+        fn prepare(text: &str) -> Cow<'_, str> {
+            Cow::Borrowed(if text == "older" { "" } else { text })
+        }
+
+        let empty_turn_with_separator = history_turn_wire_bytes(Role::User, "") + 1;
+        for remaining in [empty_turn_with_separator - 1, empty_turn_with_separator] {
+            let contents = history_turn_content_budget(Role::User) - remaining;
+            let mut newest = "\0".repeat(contents / 6);
+            newest.push_str(&"x".repeat(contents % 6));
+            let history = [user("older"), user(&newest)];
+            let calls = std::cell::Cell::new(0);
+            let internal = bound_history_turns_with_report(&history, |turn| {
+                calls.set(calls.get() + 1);
+                let prepared = prepare(&turn.text);
+                let changed = prepared != turn.text;
+                (prepared, changed, false)
+            });
+            let fits = remaining == empty_turn_with_separator;
+            assert_eq!(calls.replace(0), 1 + usize::from(fits));
+            assert_eq!(internal.report.omitted_history_turns, usize::from(!fits));
+
+            let public = bound_history_cow_with_report(&history, |text| {
+                calls.set(calls.get() + 1);
+                prepare(text)
+            });
+            assert_eq!(calls.get(), 2);
+            assert_eq!(internal, public);
+        }
     }
 }

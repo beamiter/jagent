@@ -20,11 +20,23 @@ host's `prepare` placeholder; this observation must remain unbound and scoreless
 
 When a V2 observation names a trial visible in the same context, its status and
 screen/confirm scores must match that trial. Missing context stages correspond to
-null feedback stages; equivalent numbers such as `8` and `8.0` compare equally.
-An observation may refer to a trial outside the bounded window when history was
-omitted, but not to a nonexistent trial in a complete history. Unbound failure
-observations and legacy V1 categories keep their existing behavior. A completed
-but unreconciled outcome must be reconciled before preparing another author call.
+null feedback stages. Scores compare as exact decimal values, so `8`, `8.0`,
+and `8e0` match and distinct values remain distinct even when they round to
+the same floating-point number. The prepared JSON preserves the original
+numeric text in both trial scores and feedback.
+The fixed score range of −1e100 through 1e100 applies to the original decimal
+value, including observations whose trials fall outside the visible window.
+During ordinary execution, feedback for visible trials follows their relative
+positions in `recent_trials`. Recovery can link an earlier attempt to a trial
+admitted later. Those records keep their original attempt order and still match
+the visible trial's status and scores. The relative-position check also skips
+omitted trials and unbound observations.
+Distinct trial identities named outside the bounded window must fit within
+`omitted_trials` across feedback, parent references, and the declared best.
+Repeated references to one identity share a slot. Feedback for an omitted parent
+must indicate a completed trial, and feedback for an omitted incumbent must match
+an incumbent status. Comparing scores requires a visible trial record.
+A completed outcome must be reconciled before preparing another author call.
 
 This is input validation, not remote attestation or scientific proof. All feedback
 remains untrusted user-role data. A host must associate observations with its own

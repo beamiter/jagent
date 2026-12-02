@@ -310,7 +310,8 @@ pub fn parse_tool_response_bytes(
 /// This is the tool-mode counterpart of
 /// [`crate::provider::parse_chat_response_full`]. Unlike that function an
 /// empty text body is not an error — a reply that is nothing but a tool call
-/// is the normal case. Deciding what the calls *mean* is
+/// is the normal case. Tool arguments have a per-call byte limit and a separate
+/// response-wide limit of [`MAX_MODEL_TEXT_BYTES`]. Deciding what the calls *mean* is
 /// [`ToolResponse::to_action`]'s job, so every fail-closed rule lives in one
 /// place. `response` must be trusted or already bounded; network bytes should
 /// enter through [`parse_tool_response_bytes`].
@@ -339,6 +340,7 @@ pub fn parse_tool_response(
 
 fn anthropic_parts(response: &Value) -> Result<(String, Vec<ToolCall>), ProviderError> {
     let mut calls = Vec::new();
+    let mut remaining_arguments = MAX_MODEL_TEXT_BYTES;
     let parts = response
         .get("content")
         .and_then(Value::as_array)
@@ -357,11 +359,14 @@ fn anthropic_parts(response: &Value) -> Result<(String, Vec<ToolCall>), Provider
                 ensure_tool_call_capacity(&calls)?;
                 let arguments = match part.get("input") {
                     None | Some(Value::Null) => String::new(),
-                    Some(input @ Value::Object(_)) => serialize_tool_arguments(input)?,
+                    Some(input @ Value::Object(_)) => {
+                        serialize_tool_arguments_with_budget(input, remaining_arguments)?
+                    }
                     Some(_) => {
                         return Err(malformed("tool_use input is not a JSON object"));
                     }
                 };
+                remaining_arguments -= arguments.len();
                 calls.push(ToolCall {
                     id: bounded_id(part.get("id"))?,
                     name: bounded_name(part.get("name"))?,
@@ -381,7 +386,10 @@ fn openai_parts(response: &Value) -> Result<(String, Vec<ToolCall>), ProviderErr
         Some(content) => crate::provider::content_text(content)?.unwrap_or_default(),
         None => String::new(),
     };
-    let calls = function_calls(message.and_then(|message| message.get("tool_calls")))?;
+    let calls = function_calls(
+        Provider::OpenAiCompatible,
+        message.and_then(|message| message.get("tool_calls")),
+    )?;
     Ok((text, calls))
 }
 
@@ -392,7 +400,10 @@ fn ollama_parts(response: &Value) -> Result<(String, Vec<ToolCall>), ProviderErr
         Some(Value::Null) | None => String::new(),
         Some(_) => return Err(malformed("message content is not a string")),
     };
-    let calls = function_calls(message.and_then(|message| message.get("tool_calls")))?;
+    let calls = function_calls(
+        Provider::Ollama,
+        message.and_then(|message| message.get("tool_calls")),
+    )?;
     Ok((text, calls))
 }
 
@@ -400,8 +411,12 @@ fn ollama_parts(response: &Value) -> Result<(String, Vec<ToolCall>), ProviderErr
 /// envelope. Ollama normally sends `arguments` as an object while OpenAI sends
 /// a JSON string; compatible servers exist on both sides, so accept either and
 /// feed both through the identical bounded strict action parser.
-fn function_calls(value: Option<&Value>) -> Result<Vec<ToolCall>, ProviderError> {
+fn function_calls(
+    provider: Provider,
+    value: Option<&Value>,
+) -> Result<Vec<ToolCall>, ProviderError> {
     let mut calls = Vec::new();
+    let mut remaining_arguments = MAX_MODEL_TEXT_BYTES;
     match value {
         None | Some(Value::Null) => {}
         Some(Value::Array(entries)) => {
@@ -415,19 +430,27 @@ fn function_calls(value: Option<&Value>) -> Result<Vec<ToolCall>, ProviderError>
                 let function = entry
                     .get("function")
                     .ok_or_else(|| malformed("tool_calls entry has no function object"))?;
+                if provider == Provider::Ollama {
+                    validate_ollama_function_index(function.get("index")).map_err(malformed)?;
+                }
                 // The spec sends arguments as a JSON *string*; several
                 // OpenAI-compatible servers send the object directly. Both are
                 // accepted here and re-parsed strictly either way.
                 let arguments = match function.get("arguments") {
                     None | Some(Value::Null) => String::new(),
-                    Some(Value::String(arguments)) => bounded_tool_arguments(arguments)?,
-                    Some(object @ Value::Object(_)) => serialize_tool_arguments(object)?,
+                    Some(Value::String(arguments)) => {
+                        bounded_tool_arguments(arguments, remaining_arguments)?
+                    }
+                    Some(object @ Value::Object(_)) => {
+                        serialize_tool_arguments_with_budget(object, remaining_arguments)?
+                    }
                     Some(_) => {
                         return Err(malformed(
                             "tool call arguments are neither a JSON string nor an object",
                         ))
                     }
                 };
+                remaining_arguments -= arguments.len();
                 calls.push(ToolCall {
                     id: bounded_id(entry.get("id"))?,
                     name: bounded_name(function.get("name"))?,
@@ -438,6 +461,14 @@ fn function_calls(value: Option<&Value>) -> Result<Vec<ToolCall>, ProviderError>
         Some(_) => return Err(malformed("tool_calls is not an array")),
     }
     Ok(calls)
+}
+
+pub(crate) fn validate_ollama_function_index(index: Option<&Value>) -> Result<(), &'static str> {
+    match index {
+        None | Some(Value::Null) => Ok(()),
+        Some(index) if index.as_u64().is_some() => Ok(()),
+        Some(_) => Err("Ollama tool call index is not a nonnegative integer"),
+    }
 }
 
 fn malformed(detail: &str) -> ProviderError {
@@ -453,11 +484,9 @@ fn ensure_tool_call_capacity(calls: &[ToolCall]) -> Result<(), ProviderError> {
     Ok(())
 }
 
-fn bounded_tool_arguments(arguments: &str) -> Result<String, ProviderError> {
-    if arguments.len() > MAX_TOOL_ARGUMENTS_BYTES {
-        return Err(ProviderError::ResponseTooLarge {
-            limit: MAX_TOOL_ARGUMENTS_BYTES,
-        });
+fn bounded_tool_arguments(arguments: &str, remaining: usize) -> Result<String, ProviderError> {
+    if arguments.len() > remaining.min(MAX_TOOL_ARGUMENTS_BYTES) {
+        return Err(tool_arguments_too_large(remaining));
     }
     Ok(arguments.to_string())
 }
@@ -466,12 +495,17 @@ fn bounded_tool_arguments(arguments: &str) -> Result<String, ProviderError> {
 /// `Value::to_string()` and checking afterwards would transiently allocate the
 /// entire attacker-controlled object, including JSON escaping expansion.
 pub(crate) fn serialize_tool_arguments(arguments: &Value) -> Result<String, ProviderError> {
-    let mut writer = BoundedJsonWriter::new(MAX_TOOL_ARGUMENTS_BYTES);
+    serialize_tool_arguments_with_budget(arguments, MAX_TOOL_ARGUMENTS_BYTES)
+}
+
+fn serialize_tool_arguments_with_budget(
+    arguments: &Value,
+    remaining: usize,
+) -> Result<String, ProviderError> {
+    let mut writer = BoundedJsonWriter::new(remaining.min(MAX_TOOL_ARGUMENTS_BYTES));
     if let Err(error) = serde_json::to_writer(&mut writer, arguments) {
         if writer.exceeded {
-            return Err(ProviderError::ResponseTooLarge {
-                limit: MAX_TOOL_ARGUMENTS_BYTES,
-            });
+            return Err(tool_arguments_too_large(remaining));
         }
         return Err(ProviderError::MalformedResponse(format!(
             "could not serialize tool arguments: {error}"
@@ -479,6 +513,16 @@ pub(crate) fn serialize_tool_arguments(arguments: &Value) -> Result<String, Prov
     }
     String::from_utf8(writer.bytes)
         .map_err(|_| malformed("serialized tool arguments are not valid UTF-8"))
+}
+
+fn tool_arguments_too_large(remaining: usize) -> ProviderError {
+    ProviderError::ResponseTooLarge {
+        limit: if remaining < MAX_TOOL_ARGUMENTS_BYTES {
+            MAX_MODEL_TEXT_BYTES
+        } else {
+            MAX_TOOL_ARGUMENTS_BYTES
+        },
+    }
 }
 
 struct BoundedJsonWriter {
@@ -1209,6 +1253,77 @@ mod tests {
                 limit: MAX_TOOL_ARGUMENTS_BYTES
             })
         ));
+    }
+
+    #[test]
+    fn complete_tool_responses_bound_cumulative_arguments_for_every_provider() {
+        use crate::response::AgentResponse;
+
+        let argument = |len| json!({"message": "x".repeat(len - r#"{"message":""}"#.len())});
+        for provider in [
+            Provider::Anthropic,
+            Provider::OpenAiCompatible,
+            Provider::Ollama,
+        ] {
+            for exceeds in [false, true] {
+                let mut arguments = vec![argument(MAX_TOOL_ARGUMENTS_BYTES); 4];
+                if exceeds {
+                    arguments[3] = argument(MAX_TOOL_ARGUMENTS_BYTES - 1);
+                    arguments.push(json!({}));
+                }
+                let calls: Vec<Value> = arguments
+                    .into_iter()
+                    .map(|arguments| match provider {
+                        Provider::Anthropic => {
+                            json!({"type": "tool_use", "name": "say", "input": arguments})
+                        }
+                        Provider::OpenAiCompatible => {
+                            json!({"function": {"name": "say", "arguments": arguments.to_string()}})
+                        }
+                        Provider::Ollama => {
+                            json!({"function": {"name": "say", "arguments": arguments}})
+                        }
+                    })
+                    .collect();
+                let reply = match provider {
+                    Provider::Anthropic => json!({"content": calls, "stop_reason": "tool_use"}),
+                    Provider::OpenAiCompatible => {
+                        json!({"choices": [{"message": {"tool_calls": calls}, "finish_reason": "tool_calls"}]})
+                    }
+                    Provider::Ollama => json!({"message": {"tool_calls": calls}, "done": true}),
+                };
+                let reply = reply.to_string();
+                let result = AgentResponse::parse_bytes(
+                    provider,
+                    AgentProtocol::NativeTools,
+                    reply.as_bytes(),
+                );
+                if exceeds {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(ProviderError::ResponseTooLarge {
+                                limit: MAX_MODEL_TEXT_BYTES
+                            })
+                        ),
+                        "{provider:?}"
+                    );
+                } else {
+                    let AgentResponse::NativeTools(response) = result.unwrap() else {
+                        panic!("expected a tool response");
+                    };
+                    assert_eq!(response.calls.len(), 4);
+                    assert_eq!(
+                        response
+                            .calls
+                            .iter()
+                            .map(|call| call.arguments.len())
+                            .sum::<usize>(),
+                        MAX_MODEL_TEXT_BYTES
+                    );
+                }
+            }
+        }
     }
 
     #[test]

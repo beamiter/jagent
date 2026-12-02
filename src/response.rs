@@ -6,14 +6,12 @@
 //! text parsing with [`ChatResponse`] or native-tool parsing with
 //! [`ToolResponse`] by hand.
 //!
-//! [`AgentStream`] folds the existing low-level [`StreamEvent`] values into an
-//! [`AgentResponse`] without changing which events are returned to the caller.
-//! A folded response is available only after [`StreamEvent::Done`] with valid
-//! provider completion metadata. Protocol errors, truncated streams, and
-//! native tool calls in text mode fail closed.
+//! [`AgentStream`] folds [`StreamEvent`] values into an [`AgentResponse`].
+//! It validates provider completion metadata and the selected protocol before
+//! publishing calls or [`StreamEvent::Done`].
 
 use crate::provider::{
-    decode_response_value, parse_chat_response_full, validate_agent_response_envelope,
+    decode_response_value, parse_agent_chat_response, validate_agent_response_envelope,
     ChatResponse, Provider, ProviderError, Usage,
 };
 use crate::session::{parse_action, ParseError, ParsedAction};
@@ -23,10 +21,7 @@ use serde_json::Value;
 
 const TEXT_RESPONSE_CONTAINED_TOOL_CALLS: &str =
     "text protocol response contained native tool calls";
-const TEXT_STREAM_CONTAINED_TOOL_CALL: &str = "text protocol stream contained a native tool call";
 const STREAM_NOT_COMPLETE: &str = "stream did not reach a completion event";
-const STREAM_MISSING_COMPLETION_REASON: &str =
-    "stream reached its final marker without a supported completion reason";
 
 /// One complete agent response in the wire protocol selected for its request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,10 +61,14 @@ impl AgentResponse {
         match protocol {
             AgentProtocol::Text => {
                 ensure_text_response_has_no_tool_calls(provider, value)?;
-                parse_chat_response_full(provider, value).map(Self::Text)
+                parse_agent_chat_response(provider, value).map(Self::Text)
             }
             AgentProtocol::NativeTools => {
-                parse_tool_response(provider, value).map(Self::NativeTools)
+                let mut response = parse_tool_response(provider, value)?;
+                if response.reached_token_limit {
+                    response.calls.clear();
+                }
+                Ok(Self::NativeTools(response))
             }
         }
     }
@@ -125,12 +124,10 @@ impl AgentResponse {
     }
 }
 
-/// A protocol-aware accumulator around one low-level [`StreamParser`].
+/// A protocol-aware stream parser and accumulator.
 ///
-/// [`Self::push`] and [`Self::finish`] return the parser's events unchanged so
-/// integrations can continue rendering deltas as they arrive. In parallel,
-/// the wrapper accumulates the normalized response. Call [`Self::into_response`]
-/// after observing [`StreamEvent::Done`] to obtain it.
+/// Render text deltas as they arrive, and call [`Self::into_response`] after
+/// observing [`StreamEvent::Done`] to obtain the normalized response.
 #[derive(Debug)]
 pub struct AgentStream {
     parser: StreamParser,
@@ -139,7 +136,6 @@ pub struct AgentStream {
     calls: Vec<ToolCall>,
     reached_token_limit: bool,
     usage: Option<Usage>,
-    done: bool,
     failure: Option<String>,
 }
 
@@ -147,13 +143,12 @@ impl AgentStream {
     /// Start parsing one streaming response for `provider` and `protocol`.
     pub fn new(provider: Provider, protocol: AgentProtocol) -> Self {
         Self {
-            parser: StreamParser::new(provider),
+            parser: StreamParser::for_agent(provider, protocol),
             protocol,
             text: String::new(),
             calls: Vec::new(),
             reached_token_limit: false,
             usage: None,
-            done: false,
             failure: None,
         }
     }
@@ -163,34 +158,26 @@ impl AgentStream {
         self.protocol
     }
 
-    /// Whether the low-level parser emitted [`StreamEvent::Done`]. A stream
-    /// with that marker can still have a high-level protocol mismatch;
-    /// [`Self::into_response`] remains the authoritative validation step.
+    /// Whether the parser emitted [`StreamEvent::Done`] after validating the
+    /// response envelope. Action parsing happens after [`Self::into_response`].
     pub fn is_complete(&self) -> bool {
-        self.done
+        self.parser.progress().is_complete
     }
 
     /// Content-free progress for a UI or transport diagnostic.
     ///
-    /// Includes high-level protocol failures, so `is_failed` may be true even
-    /// when the low-level parser completed. As with [`Self::is_complete`], a
-    /// completion marker is not action authorization; use
-    /// [`Self::into_response`] for final response validation.
     pub fn progress(&self) -> StreamProgress {
-        let mut progress = self.parser.progress();
-        progress.is_failed |= self.failure.is_some();
-        progress
+        self.parser.progress()
     }
 
-    /// Feed the next raw response-body chunk and return the underlying parser
-    /// events unchanged.
+    /// Feed the next raw response-body chunk and return the parser's events.
     pub fn push(&mut self, bytes: &[u8]) -> Vec<StreamEvent> {
         let events = self.parser.push(bytes);
         self.accumulate(&events);
         events
     }
 
-    /// Signal EOF and return the underlying parser events unchanged.
+    /// Signal EOF and return the parser's terminal events.
     pub fn finish(&mut self) -> Vec<StreamEvent> {
         let events = self.parser.finish();
         self.accumulate(&events);
@@ -203,12 +190,17 @@ impl AgentStream {
     /// A low-level protocol error, a stream that has not emitted
     /// [`StreamEvent::Done`], missing provider completion metadata, or a tool
     /// call observed in text mode is returned as
-    /// [`ProviderError::MalformedResponse`].
+    /// [`ProviderError::MalformedResponse`]. A normally completed blank text
+    /// response returns [`ProviderError::EmptyResponse`]. A provider generation
+    /// limit is retained as response metadata even when no text was emitted.
     pub fn into_response(self) -> Result<AgentResponse, ProviderError> {
+        if self.protocol == AgentProtocol::Text && self.parser.is_empty_completion() {
+            return Err(ProviderError::EmptyResponse);
+        }
         if let Some(message) = self.failure {
             return Err(ProviderError::MalformedResponse(message));
         }
-        if !self.done {
+        if !self.parser.progress().is_complete {
             return Err(ProviderError::MalformedResponse(
                 STREAM_NOT_COMPLETE.to_string(),
             ));
@@ -233,19 +225,9 @@ impl AgentStream {
             match event {
                 StreamEvent::TextDelta(delta) => self.text.push_str(delta),
                 StreamEvent::ReachedTokenLimit => self.reached_token_limit = true,
-                StreamEvent::ToolCall(call) => {
-                    self.calls.push(call.clone());
-                    if self.protocol == AgentProtocol::Text && self.failure.is_none() {
-                        self.failure = Some(TEXT_STREAM_CONTAINED_TOOL_CALL.to_string());
-                    }
-                }
+                StreamEvent::ToolCall(call) => self.calls.push(call.clone()),
                 StreamEvent::Usage(usage) => self.usage = Some(*usage),
-                StreamEvent::Done => {
-                    self.done = true;
-                    if !self.parser.has_explicit_completion_reason() && self.failure.is_none() {
-                        self.failure = Some(STREAM_MISSING_COMPLETION_REASON.to_string());
-                    }
-                }
+                StreamEvent::Done => {}
                 StreamEvent::Protocol(message) => {
                     if self.failure.is_none() {
                         self.failure = Some(message.clone());
@@ -271,14 +253,8 @@ fn ensure_text_response_has_no_tool_calls(
             }),
         Provider::OpenAiCompatible => {
             nonempty_tool_calls(response.pointer("/choices/0/message/tool_calls"))?
-                || response
-                    .pointer("/choices/0/message/function_call")
-                    .is_some_and(|call| !call.is_null())
         }
-        Provider::Ollama => {
-            nonempty_tool_calls(response.pointer("/message/tool_calls"))?
-                || nonempty_tool_calls(response.get("tool_calls"))?
-        }
+        Provider::Ollama => nonempty_tool_calls(response.pointer("/message/tool_calls"))?,
     };
     if has_calls {
         return Err(ProviderError::MalformedResponse(
@@ -301,7 +277,9 @@ fn nonempty_tool_calls(value: Option<&Value>) -> Result<bool, ProviderError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::parse_chat_response_full;
     use crate::session::ParsedAction;
+    use crate::stream::{STREAM_MISSING_COMPLETION_REASON, TEXT_STREAM_CONTAINED_TOOL_CALL};
     use serde_json::json;
 
     fn usage(input: u64, output: u64) -> Usage {
@@ -665,6 +643,158 @@ mod tests {
     }
 
     #[test]
+    fn openai_complete_rejects_legacy_call_alongside_native_tools() {
+        let mut envelope = json!({
+            "choices": [{
+                "message": {
+                    "content": null,
+                    "function_call": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "say", "arguments": "{\"message\":\"modern\"}"},
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }],
+        });
+        let body = envelope.to_string();
+        let response = AgentResponse::parse_bytes(
+            Provider::OpenAiCompatible,
+            AgentProtocol::NativeTools,
+            body.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            response.to_action().unwrap(),
+            ParsedAction::Say {
+                thought: None,
+                message: "modern".into(),
+            }
+        );
+
+        envelope["choices"][0]["message"]["function_call"] =
+            json!({"name": "say", "arguments": "{\"message\":\"legacy\"}"});
+        let body = envelope.to_string();
+        assert!(matches!(
+            AgentResponse::parse_bytes(
+                Provider::OpenAiCompatible,
+                AgentProtocol::NativeTools,
+                body.as_bytes()
+            ),
+            Err(ProviderError::MalformedResponse(_))
+        ));
+    }
+
+    #[test]
+    fn openai_complete_rejects_malformed_content_alongside_native_tools() {
+        let call = json!({
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "say", "arguments": "{\"message\":\"ready\"}"},
+        });
+        let complete = json!({"choices": [{
+            "message": {"role": "assistant", "tool_calls": [call]},
+            "finish_reason": "tool_calls",
+        }]});
+        let mut streamed_call = call;
+        streamed_call["index"] = json!(0);
+        let frame = json!({"choices": [{
+            "delta": {"role": "assistant", "tool_calls": [streamed_call]},
+            "finish_reason": null,
+        }]});
+        for (content, expected_text) in [
+            (None, Some("")),
+            (Some(Value::Null), Some("")),
+            (Some(json!("preamble")), Some("preamble")),
+            (
+                Some(
+                    json!([{"type": "text", "text": "first"}, {"type": "text", "text": "second"}]),
+                ),
+                Some("first\nsecond"),
+            ),
+            (Some(json!(123)), None),
+            (Some(json!(true)), None),
+            (Some(json!({"text": "unexpected object"})), None),
+        ] {
+            let mut complete = complete.clone();
+            let mut frame = frame.clone();
+            if let Some(content) = content {
+                frame["choices"][0]["delta"]["content"] = if content.is_array() {
+                    json!(expected_text.unwrap())
+                } else {
+                    content.clone()
+                };
+                complete["choices"][0]["message"]["content"] = content;
+            }
+            let provider = Provider::OpenAiCompatible;
+            let protocol = AgentProtocol::NativeTools;
+            let response =
+                AgentResponse::parse_bytes(provider, protocol, complete.to_string().as_bytes());
+            let mut stream = AgentStream::new(provider, protocol);
+            let events = stream.push(format!(
+                "data: {frame}\n\ndata: {{\"choices\":[{{\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+            ).as_bytes());
+            if let Some(text) = expected_text {
+                let response = response.unwrap();
+                assert_eq!(response.text(), text);
+                assert_eq!(response, stream.into_response().unwrap());
+            } else {
+                assert!(matches!(events.as_slice(), [StreamEvent::Protocol(_)]));
+                assert!(matches!(
+                    stream.into_response(),
+                    Err(ProviderError::MalformedResponse(_))
+                ));
+                assert!(
+                    matches!(response, Err(ProviderError::MalformedResponse(_))),
+                    "{response:?}"
+                );
+            }
+            assert!(parse_tool_response(provider, &complete)
+                .unwrap()
+                .to_action()
+                .is_ok());
+        }
+    }
+
+    #[test]
+    fn openai_complete_validates_optional_response_ids() {
+        let provider = Provider::OpenAiCompatible;
+        for (id, accepted) in [
+            (None, true),
+            (Some(Value::Null), true),
+            (Some(json!("response-1")), true),
+            (Some(json!("é".repeat(128))), true),
+            (Some(json!(9)), false),
+            (Some(json!("")), false),
+            (Some(json!("  ")), false),
+            (Some(json!("response\n1")), false),
+            (Some(json!(format!("{}x", "é".repeat(128)))), false),
+        ] {
+            let mut complete = json!({"choices": [{
+                "message": {"content": "ready"}, "finish_reason": "stop",
+            }]});
+            if let Some(id) = id {
+                complete["id"] = id;
+            }
+            let body = complete.to_string();
+            for protocol in [AgentProtocol::Text, AgentProtocol::NativeTools] {
+                let response = AgentResponse::parse_bytes(provider, protocol, body.as_bytes());
+                if accepted {
+                    assert_eq!(response.unwrap().text(), "ready");
+                } else {
+                    assert!(
+                        matches!(&response, Err(ProviderError::MalformedResponse(message)) if message.contains("response id")),
+                        "{response:?}"
+                    );
+                }
+            }
+            assert!(parse_chat_response_full(provider, &complete).is_ok());
+            assert!(parse_tool_response(provider, &complete).is_ok());
+        }
+    }
+
+    #[test]
     fn non_streaming_agent_envelopes_require_completion_metadata() {
         let fixtures = [
             (
@@ -683,6 +813,57 @@ mod tests {
                 AgentResponse::parse_value(provider, AgentProtocol::Text, &value),
                 Err(ProviderError::MalformedResponse(_))
             ));
+        }
+    }
+
+    #[test]
+    fn complete_agent_responses_validate_explicit_assistant_roles() {
+        let action = r#"{"action":"say","message":"hello"}"#;
+        for (provider, envelope, message_path) in [
+            (
+                Provider::Anthropic,
+                json!({"content": [{"type": "text", "text": action}], "stop_reason": "end_turn"}),
+                "",
+            ),
+            (
+                Provider::OpenAiCompatible,
+                json!({"choices": [{"message": {"content": action}, "finish_reason": "stop"}]}),
+                "/choices/0/message",
+            ),
+            (
+                Provider::Ollama,
+                json!({"message": {"content": action}, "done": true}),
+                "/message",
+            ),
+        ] {
+            for (role, accepted) in [
+                (None, true),
+                (Some(Value::Null), true),
+                (Some(json!("assistant")), true),
+                (Some(json!("user")), false),
+                (Some(json!(true)), false),
+            ] {
+                let mut envelope = envelope.clone();
+                if let Some(role) = role {
+                    envelope.pointer_mut(message_path).unwrap()["role"] = role;
+                }
+                let body = envelope.to_string();
+                for protocol in [AgentProtocol::Text, AgentProtocol::NativeTools] {
+                    let response = AgentResponse::parse_bytes(provider, protocol, body.as_bytes());
+                    if accepted {
+                        let response = response.unwrap();
+                        if protocol == AgentProtocol::Text {
+                            assert!(matches!(response.to_action(), Ok(ParsedAction::Say { .. })));
+                        }
+                    } else {
+                        assert!(
+                            matches!(&response, Err(ProviderError::MalformedResponse(message)) if message.contains("role")),
+                            "{provider:?} {protocol:?}: {response:?}",
+                        );
+                    }
+                }
+                assert!(parse_chat_response_full(provider, &envelope).is_ok());
+            }
         }
     }
 
@@ -720,6 +901,25 @@ mod tests {
         .to_string()
     }
 
+    fn anthropic_tool_stream_body(stop_reason: Option<&str>) -> String {
+        let frames = [
+            json!({"type": "content_block_start", "index": 0, "content_block": {
+                "type": "tool_use", "id": "call_1", "name": "run", "input": {},
+            }}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {
+                "type": "input_json_delta", "partial_json": r#"{"command":"pwd"}"#,
+            }}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": stop_reason},
+                "usage": {"input_tokens": 23, "output_tokens": 29}}),
+            json!({"type": "message_stop"}),
+        ];
+        frames
+            .iter()
+            .map(|frame| format!("data: {frame}\n\n"))
+            .collect()
+    }
+
     #[test]
     fn stream_returns_low_level_events_unchanged_while_folding_text() {
         let body = text_stream_body("stop");
@@ -753,6 +953,173 @@ mod tests {
     }
 
     #[test]
+    fn openai_stream_binds_an_explicit_response_id_across_sparse_frames() {
+        let data = json!({"choices": [{"delta": {"content":
+            r#"{"action":"say","message":"ready"}"#}}], "id": null});
+        let body = format!(
+            "data: {{\"id\":\"response-1\",\"choices\":[]}}\n\ndata: {data}\n\n\
+             data: {{\"id\":\"response-1\",\"choices\":[{{\"finish_reason\":\"stop\"}}]}}\n\n\
+             data: {{\"choices\":[],\"usage\":{{\"completion_tokens\":9}}}}\n\ndata: [DONE]\n\n"
+        );
+        let mut stream = AgentStream::new(Provider::OpenAiCompatible, AgentProtocol::Text);
+        for chunk in body.as_bytes().chunks(7) {
+            stream.push(chunk);
+        }
+        let response = stream.into_response().unwrap();
+        assert_eq!(response.usage().unwrap().output_tokens, Some(9));
+        assert_eq!(
+            response.to_action().unwrap(),
+            ParsedAction::Say {
+                thought: None,
+                message: "ready".into()
+            }
+        );
+    }
+
+    #[test]
+    fn openai_stream_rejects_changed_or_invalid_response_ids_before_emitting_payload() {
+        for (id, bind_existing) in [
+            (json!("foreign"), true),
+            (json!(7), false),
+            (json!(""), false),
+            (json!("  "), false),
+            (json!("response\n1"), false),
+            (json!("x".repeat(257)), false),
+        ] {
+            let mut stream = AgentStream::new(Provider::OpenAiCompatible, AgentProtocol::Text);
+            let opener = b"data: {\"id\":\"response-1\",\"choices\":[]}\n\n";
+            if bind_existing {
+                assert!(stream.push(opener).is_empty());
+            }
+            let frame = json!({"id": id, "choices": [{"delta": {"content":
+                r#"{"action":"say","message":"ready"}"#}, "finish_reason": "stop"}]});
+            let events = stream.push(format!("data: {frame}\n\ndata: [DONE]\n\n").as_bytes());
+            assert!(matches!(events.as_slice(), [StreamEvent::Protocol(_)]));
+            assert!(matches!(
+                stream.into_response(),
+                Err(ProviderError::MalformedResponse(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn openai_stream_does_not_publish_tool_calls_after_foreign_usage() {
+        let mut stream = AgentStream::new(Provider::OpenAiCompatible, AgentProtocol::NativeTools);
+        let tool = json!({"id": "response-1", "choices": [{"delta": {"tool_calls": [{
+            "index": 0, "id": "tool-1", "type": "function",
+            "function": {"name": "say", "arguments": "{\"message\":\"ready\"}"}
+        }]}}]});
+        let end = json!({"id": "response-1", "choices": [{"finish_reason": "tool_calls"}]});
+        assert!(stream
+            .push(format!("data: {tool}\n\ndata: {end}\n\n").as_bytes())
+            .is_empty());
+        let events = stream.push(
+            b"data: {\"id\":\"foreign\",\"choices\":[],\"usage\":{\"completion_tokens\":9}}\n\ndata: [DONE]\n\n",
+        );
+        assert!(matches!(events.as_slice(), [StreamEvent::Protocol(_)]));
+        assert!(matches!(
+            stream.into_response(),
+            Err(ProviderError::MalformedResponse(_))
+        ));
+    }
+
+    #[test]
+    fn anthropic_stream_rejects_errors_before_emitting_content_from_the_same_frame() {
+        let start = json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+                "type": "text",
+                "text": r#"{"action":"say","message":"ready"}"#,
+            },
+            "error": {"message": "provider failed"},
+        });
+        let body = format!(
+            "data: {start}\n\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+             data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}}}}\n\n\
+             data: {{\"type\":\"message_stop\"}}\n\n"
+        );
+        let mut stream = AgentStream::new(Provider::Anthropic, AgentProtocol::Text);
+        let events = stream.push(body.as_bytes());
+        assert!(matches!(events.as_slice(), [StreamEvent::Protocol(_)]));
+        assert!(matches!(
+            stream.into_response(),
+            Err(ProviderError::MalformedResponse(_))
+        ));
+    }
+
+    #[test]
+    fn agent_streams_validate_explicit_assistant_roles_before_emitting_text() {
+        let action = r#"{"action":"say","message":"hello"}"#;
+        let anthropic_tail = [
+            json!({"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "text", "text": action}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
+            json!({"type": "message_stop"}),
+        ]
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n"))
+        .collect::<String>();
+        for (provider, frame, message_path) in [
+            (
+                Provider::Anthropic,
+                json!({"type": "message_start", "message": {}}),
+                "/message",
+            ),
+            (
+                Provider::OpenAiCompatible,
+                json!({"choices": [{"delta": {"content": action}, "finish_reason": "stop"}]}),
+                "/choices/0/delta",
+            ),
+            (
+                Provider::Ollama,
+                json!({"message": {"content": action}, "done": true}),
+                "/message",
+            ),
+        ] {
+            for (role, accepted) in [
+                (None, true),
+                (Some(Value::Null), true),
+                (Some(json!("assistant")), true),
+                (Some(json!("user")), false),
+                (Some(json!(true)), false),
+            ] {
+                let mut frame = frame.clone();
+                if let Some(role) = role {
+                    frame.pointer_mut(message_path).unwrap()["role"] = role;
+                }
+                let body = match provider {
+                    Provider::Anthropic => format!("data: {frame}\n\n{anthropic_tail}"),
+                    Provider::OpenAiCompatible => format!("data: {frame}\n\ndata: [DONE]\n\n"),
+                    Provider::Ollama => format!("{frame}\n"),
+                };
+                let mut stream = AgentStream::new(provider, AgentProtocol::Text);
+                let events = stream.push(body.as_bytes());
+                if accepted {
+                    assert!(
+                        events.contains(&StreamEvent::Done),
+                        "{provider:?}: {events:?}"
+                    );
+                    assert!(matches!(
+                        stream.into_response().unwrap().to_action(),
+                        Ok(ParsedAction::Say { .. })
+                    ));
+                } else {
+                    assert!(
+                        matches!(events.as_slice(), [StreamEvent::Protocol(message)] if message.contains("role")),
+                        "{provider:?}: {events:?}",
+                    );
+                    assert!(matches!(
+                        stream.into_response(),
+                        Err(ProviderError::MalformedResponse(_))
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn streamed_text_at_the_token_limit_never_becomes_an_action() {
         let mut stream = AgentStream::new(Provider::OpenAiCompatible, AgentProtocol::Text);
         let events = stream.push(text_stream_body("length").as_bytes());
@@ -762,6 +1129,80 @@ mod tests {
         let response = stream.into_response().unwrap();
         assert!(response.reached_token_limit());
         assert_eq!(response.to_action(), Err(ParseError::TruncatedResponse));
+    }
+
+    #[test]
+    fn text_completion_matches_streaming_with_empty_output() {
+        for text in ["", " \n\t"] {
+            for limited in [false, true] {
+                let openai_reason = if limited { "length" } else { "stop" };
+                let anthropic_reason = if limited { "max_tokens" } else { "end_turn" };
+                let openai_delta = json!({"choices": [{"delta": {"content": text},
+                    "finish_reason": openai_reason}], "usage": {"prompt_tokens": 7, "completion_tokens": 0}});
+                let anthropic_start = json!({"type": "content_block_start", "index": 0,
+                    "content_block": {"type": "text", "text": text}});
+                let anthropic_delta = json!({"type": "message_delta",
+                    "delta": {"stop_reason": anthropic_reason},
+                    "usage": {"input_tokens": 7, "output_tokens": 0}});
+                let ollama = json!({"message": {"content": text}, "done": true,
+                    "done_reason": openai_reason, "prompt_eval_count": 7, "eval_count": 0});
+                for (provider, complete, body) in [
+                    (
+                        Provider::OpenAiCompatible,
+                        json!({"choices": [{"message": {"content": text},
+                            "finish_reason": openai_reason}], "usage": {"prompt_tokens": 7, "completion_tokens": 0}}),
+                        format!("data: {openai_delta}\n\ndata: [DONE]\n\n"),
+                    ),
+                    (
+                        Provider::Anthropic,
+                        json!({"content": [{"type": "text", "text": text}], "stop_reason": anthropic_reason,
+                            "usage": {"input_tokens": 7, "output_tokens": 0}}),
+                        format!("data: {anthropic_start}\n\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+                            data: {anthropic_delta}\n\ndata: {{\"type\":\"message_stop\"}}\n\n"),
+                    ),
+                    (Provider::Ollama, ollama.clone(), format!("{ollama}\n")),
+                ] {
+                    if !limited && text.is_empty() {
+                        let complete =
+                            AgentResponse::parse_value(provider, AgentProtocol::NativeTools, &complete)
+                                .unwrap();
+                        let mut stream = AgentStream::new(provider, AgentProtocol::NativeTools);
+                        assert!(stream.push(body.as_bytes()).contains(&StreamEvent::Done));
+                        assert_eq!(stream.into_response().unwrap(), complete);
+                        assert_eq!(complete.to_action(), Err(ParseError::NoToolCall));
+                    }
+                    let complete = AgentResponse::parse_value(provider, AgentProtocol::Text, &complete);
+                    let mut stream = AgentStream::new(provider, AgentProtocol::Text);
+                    assert_eq!(
+                        stream.push(body.as_bytes()).contains(&StreamEvent::Done),
+                        limited,
+                        "{provider:?}"
+                    );
+                    assert_eq!(stream.progress().is_failed, !limited, "{provider:?}");
+                    let streamed = stream.into_response();
+                    if limited {
+                        let complete = complete.unwrap();
+                        assert_eq!(complete, streamed.unwrap());
+                        assert_eq!(complete.text(), text);
+                        assert_eq!(complete.usage(), Some(usage(7, 0)));
+                        assert_eq!(complete.to_action(), Err(ParseError::TruncatedResponse));
+                        let mut session = crate::session::AgentSession::new(1);
+                        session.submit_user("Summarize the result").unwrap();
+                        let token = session.model_request_token().unwrap();
+                        assert!(matches!(
+                            session.accept_agent_response_for(&token, &complete),
+                            Err(crate::session::ModelRequestError::Session(
+                                crate::session::SessionError::Protocol(ParseError::TruncatedResponse)
+                            ))
+                        ));
+                        assert_eq!(session.turns_used(), 1);
+                    } else {
+                        assert!(matches!(complete, Err(ProviderError::EmptyResponse)));
+                        assert!(matches!(streamed, Err(ProviderError::EmptyResponse)));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -786,17 +1227,117 @@ mod tests {
     }
 
     #[test]
+    fn native_streams_discard_limited_calls_and_preserve_generation_metadata() {
+        let anthropic = json!({"content": [{"type": "tool_use", "id": "call_1", "name": "run",
+            "input": {"command": "pwd"}}], "stop_reason": "max_tokens",
+            "usage": {"input_tokens": 23, "output_tokens": 29}});
+        let openai = json!({"choices": [{"message": {"tool_calls": [{"id": "call_1",
+            "function": {"name": "run", "arguments": r#"{"command":"pwd"}"#}}]},
+            "finish_reason": "length"}], "usage": {"prompt_tokens": 23, "completion_tokens": 29}});
+        let ollama = json!({"message": {"tool_calls": [
+            {"function": {"name": "run", "arguments": {"command": "pwd"}}},
+        ]}, "done": true, "done_reason": "length", "prompt_eval_count": 23, "eval_count": 29});
+        for (provider, complete, body) in [
+            (
+                Provider::Anthropic,
+                anthropic,
+                anthropic_tool_stream_body(Some("max_tokens")),
+            ),
+            (
+                Provider::OpenAiCompatible,
+                openai,
+                tool_stream_body().replace(
+                    "\"finish_reason\":\"tool_calls\"",
+                    "\"finish_reason\":\"length\"",
+                ),
+            ),
+            (Provider::Ollama, ollama.clone(), format!("{ollama}\n")),
+        ] {
+            let mut stream = AgentStream::new(provider, AgentProtocol::NativeTools);
+            let mut events = Vec::new();
+            for chunk in body.as_bytes().chunks(7) {
+                events.extend(stream.push(chunk));
+            }
+            events.extend(stream.finish());
+            assert_eq!(
+                events,
+                [
+                    StreamEvent::ReachedTokenLimit,
+                    StreamEvent::Usage(usage(23, 29)),
+                    StreamEvent::Done
+                ],
+                "{provider:?}"
+            );
+            assert_eq!(stream.progress().tool_calls, 1);
+            let response = stream.into_response().unwrap();
+            assert_eq!(
+                response,
+                AgentResponse::parse_value(provider, AgentProtocol::NativeTools, &complete)
+                    .unwrap()
+            );
+            assert_eq!(response.usage(), Some(usage(23, 29)));
+            assert!(
+                matches!(&response, AgentResponse::NativeTools(reply) if reply.calls.is_empty())
+            );
+
+            let mut session = crate::session::AgentSession::new(1);
+            session.submit_user("Show the current directory").unwrap();
+            let request = session.model_request_token().unwrap();
+            assert!(matches!(
+                session.accept_agent_response_for(&request, &response),
+                Err(crate::session::ModelRequestError::Session(
+                    crate::session::SessionError::Protocol(ParseError::TruncatedResponse)
+                ))
+            ));
+            assert_eq!(session.turns_used(), 1);
+            assert!(session.pending_proposal().is_none());
+        }
+    }
+
+    #[test]
+    fn native_streams_never_publish_calls_without_completion_metadata() {
+        for (provider, body) in [
+            (Provider::Anthropic, anthropic_tool_stream_body(None)),
+            (
+                Provider::OpenAiCompatible,
+                tool_stream_body()
+                    .replace("\"finish_reason\":\"tool_calls\"", "\"finish_reason\":null"),
+            ),
+        ] {
+            let mut direct = StreamParser::new(provider);
+            assert!(direct
+                .push(body.as_bytes())
+                .iter()
+                .any(|event| matches!(event, StreamEvent::ToolCall(_))));
+            let mut agent = AgentStream::new(provider, AgentProtocol::NativeTools);
+            assert!(
+                matches!(
+                    agent.push(body.as_bytes()).as_slice(),
+                    [StreamEvent::Protocol(_)]
+                ),
+                "{provider:?}"
+            );
+            assert!(agent.progress().is_failed);
+            assert!(!agent.is_complete());
+            assert!(matches!(
+                agent.into_response(),
+                Err(ProviderError::MalformedResponse(_))
+            ));
+        }
+    }
+
+    #[test]
     fn text_stream_with_a_tool_call_fails_closed() {
         let mut stream = AgentStream::new(Provider::OpenAiCompatible, AgentProtocol::Text);
         let events = stream.push(tool_stream_body().as_bytes());
-        // AgentStream remains a transparent event wrapper, but refuses to
-        // promote the mismatched event sequence into an AgentResponse.
-        assert!(events
-            .iter()
-            .any(|event| matches!(event, StreamEvent::ToolCall(_))));
-        assert!(events.contains(&StreamEvent::Done));
+        assert_eq!(
+            events,
+            [StreamEvent::Protocol(
+                TEXT_STREAM_CONTAINED_TOOL_CALL.into()
+            )]
+        );
         let progress = stream.progress();
-        assert!(progress.is_complete);
+        assert!(!progress.is_complete);
         assert!(progress.is_failed);
         assert_eq!(progress.tool_calls, 1);
         assert!(matches!(
@@ -804,6 +1345,292 @@ mod tests {
             Err(ProviderError::MalformedResponse(message))
                 if message == TEXT_STREAM_CONTAINED_TOOL_CALL
         ));
+    }
+
+    #[test]
+    fn ollama_rejects_misplaced_tool_calls_in_both_delivery_modes() {
+        let action = r#"{"action":"say","message":"hello"}"#;
+        let call = json!({"function": {"name": "say", "arguments": {"message": "hello"}}});
+        for (protocol, message) in [
+            (AgentProtocol::Text, json!({"content": action})),
+            (AgentProtocol::NativeTools, json!({"tool_calls": [call]})),
+        ] {
+            let mut frame = json!({"message": message, "done": true, "done_reason": "stop"});
+            for tool_calls in [json!([call]), call.clone()] {
+                frame["tool_calls"] = tool_calls;
+                let body = format!("{frame}\n");
+                assert!(matches!(
+                    AgentResponse::parse_bytes(Provider::Ollama, protocol, body.as_bytes()),
+                    Err(ProviderError::MalformedResponse(_))
+                ));
+                let mut stream = AgentStream::new(Provider::Ollama, protocol);
+                let events = stream.push(body.as_bytes());
+                assert!(matches!(events.as_slice(), [StreamEvent::Protocol(_)]));
+                assert!(matches!(
+                    stream.into_response(),
+                    Err(ProviderError::MalformedResponse(_))
+                ));
+            }
+
+            for tool_calls in [Value::Null, json!([])] {
+                frame["tool_calls"] = tool_calls;
+                let body = format!("{frame}\n");
+                let complete =
+                    AgentResponse::parse_bytes(Provider::Ollama, protocol, body.as_bytes())
+                        .unwrap();
+                let mut stream = AgentStream::new(Provider::Ollama, protocol);
+                assert!(stream.push(body.as_bytes()).contains(&StreamEvent::Done));
+                assert_eq!(stream.into_response().unwrap(), complete);
+                assert_eq!(
+                    complete.to_action().unwrap(),
+                    ParsedAction::Say {
+                        thought: None,
+                        message: "hello".into()
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ollama_validates_optional_native_function_indexes_in_both_delivery_modes() {
+        let mut frame = json!({
+            "message": {"role": "assistant", "tool_calls": [{
+                "function": {"name": "say", "arguments": {"message": "ready"}},
+            }]},
+            "done": true,
+            "done_reason": "stop",
+        });
+        let target = "/message/tool_calls/0/function";
+        let protocol = AgentProtocol::NativeTools;
+        for index in [None, Some(Value::Null), Some(json!(0)), Some(json!(9))] {
+            let function = frame.pointer_mut(target).unwrap().as_object_mut().unwrap();
+            if let Some(index) = index {
+                function.insert("index".into(), index);
+            } else {
+                function.remove("index");
+            }
+            let body = format!("{frame}\n");
+            let complete =
+                AgentResponse::parse_bytes(Provider::Ollama, protocol, body.as_bytes()).unwrap();
+            let mut stream = AgentStream::new(Provider::Ollama, protocol);
+            assert!(stream.push(body.as_bytes()).contains(&StreamEvent::Done));
+            assert_eq!(stream.into_response().unwrap(), complete);
+            assert_eq!(
+                complete.to_action().unwrap(),
+                ParsedAction::Say {
+                    thought: None,
+                    message: "ready".into(),
+                }
+            );
+        }
+
+        let diagnostic = "Ollama tool call index is not a nonnegative integer";
+        for index in [json!(-1), json!(1.5), json!("0"), json!(false), json!({})] {
+            frame.pointer_mut(target).unwrap()["index"] = index;
+            let body = format!("{frame}\n");
+            let error = ProviderError::MalformedResponse(diagnostic.into());
+            assert_eq!(
+                AgentResponse::parse_bytes(Provider::Ollama, protocol, body.as_bytes()),
+                Err(error.clone())
+            );
+            let mut stream = AgentStream::new(Provider::Ollama, protocol);
+            assert_eq!(
+                stream.push(body.as_bytes()),
+                [StreamEvent::Protocol(diagnostic.into())]
+            );
+            assert_eq!(stream.into_response(), Err(error));
+        }
+    }
+
+    #[test]
+    fn ollama_stream_rejects_malformed_message_and_done_before_emitting_payload() {
+        let content = r#"{"action":"say","message":"ready"}"#;
+        for malformed_frame in [
+            json!({"message": {"content": content}, "done": "false"}),
+            json!({"message": {"content": content}, "done": null}),
+            json!({"message": "invalid", "done": true}),
+            json!({"message": [], "done": false}),
+            json!({"message": null, "done": true}),
+        ] {
+            let mut stream = AgentStream::new(Provider::Ollama, AgentProtocol::Text);
+            let prior = json!({"message": {"content": content}, "done": false});
+            assert!(matches!(
+                stream.push(format!("{prior}\n").as_bytes()).as_slice(),
+                [StreamEvent::TextDelta(_)]
+            ));
+            let events = stream.push(format!("{malformed_frame}\n").as_bytes());
+            assert!(matches!(events.as_slice(), [StreamEvent::Protocol(_)]));
+            assert!(stream.push(b"{\"done\":true}\n").is_empty());
+            assert!(matches!(
+                stream.into_response(),
+                Err(ProviderError::MalformedResponse(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn ollama_stream_rejects_invalid_done_reasons_before_emitting_payload() {
+        let content = r#"{"action":"say","message":"ready"}"#;
+        let message = json!({"content": content});
+        for malformed_frame in [
+            json!({"message": message, "done": false, "done_reason": "length"}),
+            json!({"message": message, "done_reason": "stop"}),
+            json!({"message": message, "done": false, "done_reason": false}),
+            json!({"message": message, "done": true, "done_reason": "unsupported"}),
+            json!({"message": message, "done": true, "done_reason": false}),
+        ] {
+            let mut stream = AgentStream::new(Provider::Ollama, AgentProtocol::Text);
+            let body = format!("{malformed_frame}\n{{\"done\":true,\"done_reason\":\"stop\"}}\n");
+            let events = stream.push(body.as_bytes());
+            assert!(
+                matches!(events.as_slice(), [StreamEvent::Protocol(_)]),
+                "{malformed_frame}: {events:?}"
+            );
+            assert!(matches!(
+                stream.into_response(),
+                Err(ProviderError::MalformedResponse(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn ollama_stream_allows_sparse_frames_and_optional_done_reason() {
+        let first = json!({"message": {"content": r#"{"action":"say","message":"ready"}"#}});
+        let sparse = json!({"done": false, "done_reason": null});
+        for terminal in [
+            json!({"done": true, "eval_count": 9}),
+            json!({"done": true, "done_reason": null, "eval_count": 9}),
+        ] {
+            let mut stream = AgentStream::new(Provider::Ollama, AgentProtocol::Text);
+            assert!(stream
+                .push(format!("{first}\n{sparse}\n{terminal}\n").as_bytes())
+                .contains(&StreamEvent::Done));
+            let response = stream.into_response().unwrap();
+            assert_eq!(response.usage().unwrap().output_tokens, Some(9));
+            assert_eq!(
+                response.to_action().unwrap(),
+                ParsedAction::Say {
+                    thought: None,
+                    message: "ready".into(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn ollama_complete_and_streaming_accept_a_null_done_reason() {
+        let action = r#"{"action":"say","message":"hello"}"#;
+        for (protocol, message) in [
+            (AgentProtocol::Text, json!({"content": action})),
+            (
+                AgentProtocol::NativeTools,
+                json!({"tool_calls": [{"function": {
+                    "name": "say", "arguments": {"message": "hello"},
+                }}]}),
+            ),
+        ] {
+            let mut frame = json!({"message": message, "done": true, "eval_count": 9});
+            let omitted = AgentResponse::parse_value(Provider::Ollama, protocol, &frame).unwrap();
+            frame["done_reason"] = Value::Null;
+            let body = format!("{frame}\n");
+            let complete = AgentResponse::parse_bytes(Provider::Ollama, protocol, body.as_bytes())
+                .expect("null done_reason should be equivalent to omission");
+            let mut stream = AgentStream::new(Provider::Ollama, protocol);
+            assert!(stream.push(body.as_bytes()).contains(&StreamEvent::Done));
+            assert_eq!(stream.into_response().unwrap(), complete);
+            assert_eq!(complete, omitted);
+            assert_eq!(
+                complete.to_action().unwrap(),
+                ParsedAction::Say {
+                    thought: None,
+                    message: "hello".into(),
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn ollama_agent_text_only_uses_chat_message_content() {
+        let chat_action = r#"{"action":"say","message":"hello from chat"}"#;
+        let legacy_action = r#"{"action":"say","message":"hello from generate"}"#;
+        let mut frame = json!({"message": {"role": "assistant"}, "response": legacy_action,
+                               "done": true, "done_reason": "stop"});
+        for (content, malformed) in [
+            (None, false),
+            (Some(Value::Null), false),
+            (Some(json!(true)), true),
+        ] {
+            if let Some(content) = content {
+                frame["message"]["content"] = content;
+            }
+            assert_eq!(
+                parse_chat_response_full(Provider::Ollama, &frame)
+                    .unwrap()
+                    .text,
+                legacy_action
+            );
+
+            let body = format!("{frame}\n");
+            let complete =
+                AgentResponse::parse_bytes(Provider::Ollama, AgentProtocol::Text, body.as_bytes());
+            if malformed {
+                assert!(
+                    matches!(complete, Err(ProviderError::MalformedResponse(message)) if message.contains("content is not a string"))
+                );
+                assert!(matches!(
+                    AgentResponse::parse_value(Provider::Ollama, AgentProtocol::NativeTools, &frame),
+                    Err(ProviderError::MalformedResponse(message)) if message.contains("content is not a string")
+                ));
+            } else {
+                assert!(matches!(complete, Err(ProviderError::EmptyResponse)));
+            }
+            let mut stream = AgentStream::new(Provider::Ollama, AgentProtocol::Text);
+            assert!(matches!(
+                stream.push(body.as_bytes()).as_slice(),
+                [StreamEvent::Protocol(_)]
+            ));
+            let streamed = stream.into_response();
+            if malformed {
+                assert!(matches!(streamed, Err(ProviderError::MalformedResponse(_))));
+            } else {
+                assert!(matches!(streamed, Err(ProviderError::EmptyResponse)));
+            }
+        }
+
+        frame["message"]["content"] = json!(chat_action);
+        let complete =
+            AgentResponse::parse_value(Provider::Ollama, AgentProtocol::Text, &frame).unwrap();
+        let mut stream = AgentStream::new(Provider::Ollama, AgentProtocol::Text);
+        assert!(stream
+            .push(format!("{frame}\n").as_bytes())
+            .contains(&StreamEvent::Done));
+        assert_eq!(stream.into_response().unwrap(), complete);
+        assert_eq!(complete.text(), chat_action);
+    }
+
+    #[test]
+    fn ollama_terminal_length_preserves_text_and_usage_without_authorizing_action() {
+        let content = r#"{"action":"say","message":"ready"}"#;
+        let terminal = json!({
+            "message": {"content": content},
+            "done": true,
+            "done_reason": "length",
+            "prompt_eval_count": 7,
+            "eval_count": 9,
+        });
+        let mut stream = AgentStream::new(Provider::Ollama, AgentProtocol::Text);
+        assert_eq!(
+            stream.push(format!("{terminal}\n").as_bytes()),
+            vec![
+                StreamEvent::TextDelta(content.into()),
+                StreamEvent::ReachedTokenLimit,
+                StreamEvent::Usage(usage(7, 9)),
+                StreamEvent::Done,
+            ]
+        );
+        let response = stream.into_response().unwrap();
+        assert_eq!(response.to_action(), Err(ParseError::TruncatedResponse));
     }
 
     #[test]
@@ -827,7 +1654,7 @@ mod tests {
         missing_reason.push(
             b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\ndata: [DONE]\n\n",
         );
-        assert!(missing_reason.progress().is_complete);
+        assert!(!missing_reason.progress().is_complete);
         assert!(missing_reason.progress().is_failed);
         assert!(missing_reason.into_response().is_err());
     }
@@ -883,9 +1710,12 @@ mod tests {
         for (provider, body) in fixtures {
             let mut stream = AgentStream::new(provider, AgentProtocol::Text);
             let events = stream.push(body.as_bytes());
-            // Preserve the established low-level event stream for compatible
-            // parsers while refusing to promote it through the Agent API.
-            assert!(events.contains(&StreamEvent::Done), "{provider:?}");
+            assert!(
+                matches!(events.last(), Some(StreamEvent::Protocol(message))
+                if message == STREAM_MISSING_COMPLETION_REASON),
+                "{provider:?}"
+            );
+            assert!(!events.contains(&StreamEvent::Done), "{provider:?}");
             assert!(matches!(
                 stream.into_response(),
                 Err(ProviderError::MalformedResponse(message))

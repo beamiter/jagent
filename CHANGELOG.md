@@ -9,18 +9,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Typed research feedback is checked against visible context trial statuses and
-  scores, with numeric equivalence and omitted-history compatibility. Complete
-  histories reject unknown feedback trial identities; V1 categories are unchanged.
+- Typed research feedback checks visible context trial statuses and exact
+  decimal scores, with numeric equivalence and omitted-history compatibility.
+  Complete histories reject unknown feedback trial identities.
 
 - Research contexts cross-check the declared best against complete histories and
   the visible baseline against its frozen commit, while allowing omitted history.
 - Research contexts reject `needs_proposal` when a visible trial is queued or
   running, without requiring pending work to appear in a bounded nonready window.
+- A complete research history needs a successful original or retried baseline
+  before it can request a proposal.
+- Proposal-ready histories validate baseline retry order and keep the declared
+  best aligned with the latest visible promotion.
+- V2 feedback keeps original attempt order for recovered trials admitted later
+  and still checks their visible status and scores.
+- Prepared research messages preserve objective, budget, and score numbers
+  exactly and count those bytes toward the embedded context limit.
+- Research requests report structural errors before extracting exact numbers.
+  Fixed context and feedback bounds are checked against the original decimal.
+- Proposal-ready contexts reject a hidden incumbent when visible lineage proves
+  a descendant was promoted, or when a kept trial supersedes the original baseline.
+- Research proposals enforce the 32 KiB limit on jsh's canonical encoding as
+  well as on the received JSON bytes.
+- Exact-limit proposal evidence can be validated and replayed with its final
+  newline.
+- Research path length checks use the same Unicode character limit as jsh.
+- Proposal, edit-plan, and trial hypotheses use jsh's whitespace rules to
+  reject blank text.
 - Research validation now requires stage-specific failure categories, distinct
   feedback trial identities, admission before bound feedback and screening before
   confirmation. Context scores must agree with trial status. Existing valid V1/V2
   inputs and model edit-plan schemas remain unchanged.
+- Successful remote observations expose their exact digest-verified metrics
+  JSON through `metrics_artifact_json()`, preserving wide integer measurements.
 
 - Added opaque `ModelRequestToken` identities and checked response/failure
   ingestion methods to isolate asynchronous attempts across retries,
@@ -85,10 +106,104 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- History budgeting reuses compact prepared text that already fits and avoids
+  allocating a sampled copy of a turn outside the retained window.
+- JSON duplicate-member checks borrow unescaped names and keep small objects'
+  member tracking on the stack.
+- History byte accounting measures JSON escaping directly from UTF-8 bytes.
+- History elision counts only the changed edges between candidate samples
+  when fitting text into the encoded JSON budget.
+- History preparation trims the oldest assistant turns in one pass before
+  restoring chronological order.
+- Selected terminal blocks serialize directly from their typed JSON fields.
+- Session prompts preserve the latest retained user instruction and select
+  complete recent turns when the transcript exceeds the prompt budget.
+  Approved proposals stay with their execution results, and a prompt marker
+  reports omitted activity separately from in-memory transcript compaction.
+- Session prompt rendering appends retained turns directly to one buffer.
+- Redaction can skip its ordered replacements after one scan finds no
+  candidate matches in ASCII text.
+- Default agent request redaction scrubs decoded terminal and environment
+  fields, keeps their JSON parseable, and reports elision when replacements
+  exceed the prompt budget.
+- Default redaction also scrubs decoded `say` and `run` actions replayed in
+  session prompts. Multiline private-key redaction still spans replay-shaped
+  lines inside a plaintext key block.
+- Ordinary chat redaction recognizes the prompt builders' canonical terminal
+  and environment sections and preserves their JSON.
+- Redaction covers complete compound credentials in Bearer, explicit token
+  and API-key headers, and sensitive URL parameters even when a provider rule
+  matched only one segment.
+- Prompt composition reserves the bounded session and environment before
+  sampling selected terminal context against the encoded request budget.
+- Complete Ollama agent responses match streaming chat handling for optional
+  `done_reason` and nested `message.content`.
+- A normally completed blank text response reports `EmptyResponse` in
+  either delivery mode. Generation-limited text responses retain their limit
+  and usage metadata even when no text was emitted.
+- Agent streams validate completion metadata and the selected protocol before
+  publishing tool calls or `Done`. Generation-limited native replies report
+  the limit and usage while discarding tool calls in both delivery modes.
+- Anthropic streaming requires an object for non-null `message_start.message`.
+  OpenAI-compatible frames require distinct tool-call indexes within a frame.
+- OpenAI-compatible complete responses validate the types of content and
+  optional response IDs. Complete and streaming responses share the ID check.
+- Ordinary chat decoding rejects explicit provider errors, Anthropic pauses
+  and refusals, OpenAI refusals and filters, and incomplete Ollama responses.
+  Complete chat, tool, and research decoders reject OpenAI streaming chunks.
+- Research author completion decoding rejects explicit provider error markers
+  before reading any choices.
+- Endpoint validation rejects bare hexadecimal IPv4 spellings that URL parsers
+  can interpret as numeric hosts.
+- Research context uses round-trip JSON floats for reservation checks at the
+  exact budget boundary. Pending actions require a visible matching trial or
+  an unclaimed omitted slot for one.
+- Research snapshots check queued evaluation, budget exhaustion, and baseline
+  retry against available budget and visible work in jsh's decision order.
+- Research snapshots reject a second visible running trial and scores attached
+  to work still running.
+- jsh stage means stay within the observed seed-score range under floating-point
+  rounding.
+- Research objectives and remote result keys use the evaluator's shared
+  128-character metric-name limit.
+- Agent run proposals validate the raw command before trimming surrounding
+  spaces, so boundary control characters and overlong commands are rejected.
+- Research edit requests validate the embedded context in the decoded input
+  and use that same data to build the authoring prompt.
+- Research proposal preparation serializes the validated context by reference
+  and preserves the existing prompt and schema.
+- Sessions update their transcript byte counts when turns change. History
+  compaction and snapshot capture reuse those counts. Prompt byte accounting
+  measures rendered fields without allocating a rendered turn.
+- Snapshot restore excludes command-execution diagnostics from the possible
+  model-turn count in complete histories. History compaction keeps approved
+  proposals and their execution diagnostics together.
+- Snapshot restore requires a pending model attempt immediately after a
+  reported execution failure when model turns remain.
+- Snapshot restore rejects user input immediately following a proposal-bound
+  execution failure that left the session awaiting the model.
+- Snapshot restore rejects new user input and model attempts after retained
+  actions prove that the session turn budget is exhausted.
+- Remote observation metrics follow the jsh evaluator's name, count, and
+  finite-number bounds.
+- Successful remote observations verify `metrics_sha256` over the metrics
+  artifact encoded in jsh's canonical JSON format.
+- Research author completion decoding accepts an empty refusal indicator and
+  enforces the 64 KiB next-round source budget across the resulting file set.
+- Anthropic and OpenAI-compatible streams reject named SSE error events
+  before emitting text, tool calls, or completion from those frames.
+- High-level Agent stream diagnostics report provider errors and unsupported
+  metadata without exposing the provider's error body or field values.
+- Research path validation shares an allocation-free path prefix check between
+  editable/protected overlap checks and source-authoring requests.
 - Request preparation reuses its already-bounded history by reference, with
   independent canonical-history validation and cached encoded-size accounting.
   It no longer clones/bounds the same history a second time; provider request
   bytes and truthful history diagnostics are preserved.
+- High-level request preparation skips redaction for older turns when their
+  mandatory message framing alone cannot fit in the remaining history budget.
+- Provider request serialization borrows message text, system prompts, and
+  extension values directly.
 - Streaming processes complete lines directly from transport chunks, reuses
   fragmented-line and SSE buffers, and avoids cloning tool-delta JSON arrays
   or Ollama argument objects. Tool-field limits are checked before copying.
@@ -125,6 +240,105 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Structured complete chat responses retain usage and the generation-limit
+  flag when the provider stops before emitting visible text.
+- Edit request and plan debug output reports counts without exposing source
+  contents, paths, or hypotheses.
+- Prepared history debug output shows the message count and preparation report
+  without exposing message text.
+- Ordinary complete Ollama chat rejects a non-boolean `done` field.
+- OpenAI-compatible streams accept a bounded JSON object for a native tool
+  call's arguments, including the shape used by Mistral.
+- Complete OpenAI-compatible replies treat Mistral's `model_length` as
+  truncation and reject an explicit generation `error`.
+- Anthropic streams validate the `message_delta` container before using stop
+  metadata or usage.
+- Anthropic streams accept server tool argument fragments and omit those calls
+  from the tools returned for local execution.
+- Request redaction covers adjacent shell fragments in an explicit credential
+  assignment, including quoted segments in terminal evidence.
+- Complete OpenAI-compatible Agent replies validate typed text and thinking
+  chunks. Extraction excludes thinking from visible reply text.
+- Signed remote research results apply the metric limit to exact integer
+  tokens before accepting the canonical artifact.
+- Live transcript and snapshot compaction retain rejection feedback together
+  with the proposal it addresses.
+- Successful OpenAI-compatible tool streams require a function name before
+  publishing native calls, matching complete-response decoding.
+- Anthropic streams reject mismatched known SSE event names before publishing
+  frame content or completing tool calls.
+- Complete OpenAI-compatible replies reject explicit multipart refusal markers
+  in chat and native tool responses.
+- OpenAI-compatible streams validate terminal metadata and the tool-list shape
+  before publishing content from that frame.
+- Anthropic completion parsing recognizes an explicit refusal in structured
+  stop details, including in streamed responses.
+- Ollama validates the optional native function index in complete and streamed
+  replies.
+- OpenAI-compatible streams accept typed text chunks used by Mistral reasoning
+  streams while keeping thinking chunks out of visible text.
+- Complete native-tool replies enforce the same cumulative argument budget as
+  streamed replies.
+- Anthropic streamed text blocks must finish in content order before the next
+  text block begins, preserving the boundaries of the final response.
+- Ollama streams retain usage counters from valid nonterminal frames when the
+  terminal frame supplies only the remaining counters.
+- Authenticated remote research responses accept an optional UTF-8 BOM within
+  the original signed byte limit.
+- Anthropic streams retain cumulative usage updates before `message_stop`,
+  including metadata sent after the stop reason.
+- Selected terminal blocks preserve fitting command and working-directory
+  metadata before spending the remaining JSON budget on output.
+- Anthropic streams reject prefilled content and terminal stop reasons in
+  the initial `message_start` envelope before accepting tool fragments.
+- OpenAI-compatible streams reject complete response objects or messages before
+  they can emit text or finalize a pending tool call.
+- A content-filtered OpenAI-compatible frame emits its error before publishing
+  any text or tool fragments from that frame.
+- Research validation binds commits, selected blobs, and proposal schemas to
+  the frozen repository's SHA-1 or SHA-256 object ID width.
+- OpenAI-compatible and Ollama streams reject explicitly typed provider error
+  frames before emitting text, tool calls, or completion.
+- Research contexts accept literal whitespace-only Git path prefixes that
+  jsh can freeze in a manifest. Selected source paths still require nonblank names.
+- Request builders check credential requirements and system prompt length
+  before processing history.
+- User prompts reserve encoded space for the complete environment and terminal
+  context sections before shortening the instruction.
+- OpenAI-compatible streams bind explicit response IDs across content and
+  usage frames and reject repeated finish reasons. Anthropic streams reject
+  repeated or late `message_start` events and malformed stop-reason types.
+- Edited approvals and rejections with feedback check cancellation and proposal
+  identity before validating the submitted content.
+- Agent response decoders reject explicit non-assistant roles in complete
+  and streamed output.
+- Recover older compacted version-1 snapshots that start with the output of an
+  omitted proposal. Restoration discards the unbound output and validates the
+  remaining transcript normally.
+- Sessions remain restorable at the proposal identifier limit. A model reply
+  that attempts to allocate another identifier consumes only its own turn.
+- Complete OpenAI-compatible agent responses reject legacy `function_call`
+  payloads. Anthropic streams reject errors on ordinary frames before emitting
+  their content.
+- Remote research observations require a positive lease interval and a matching
+  exchange nonce with nonblank, NUL-free text.
+- Live session snapshots stay within the 256 KiB JSON limit by retaining the
+  most recent restorable history when escaping expands the encoded transcript.
+- Research snapshots require visible parents to be completed and to precede
+  their children. Omitted parent, incumbent, and feedback identities share the
+  same trial count. Feedback for a known omitted trial must agree with its
+  status as a parent or incumbent.
+- Model retry failures preserve the recorded execution outcome in restored
+  version 1 sessions, including older unknown-result diagnostics.
+- Research contexts bind a declared original baseline and visible successful
+  baseline retries to the frozen commit, including when the original trial is
+  outside the visible window.
+- Ollama agent responses reject misplaced top-level tool calls in both complete
+  and streaming delivery. Streams reject misplaced calls and invalid types for
+  `message` or `done` before emitting the frame's payload. A non-null
+  `done_reason` is validated on its terminal frame before payload publication.
+- Main CI runs its minimum-version checks with Rust 1.86 explicitly, even with
+  the repository's stable toolchain override active.
 - Submitting new input at the final turn no longer overwrites a pending
   approval, in-flight execution, or completed state with `TurnLimitReached`.
   Rejected transitions leave the session and its snapshot unchanged.
@@ -163,6 +377,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   native `Value` decoding otherwise reparsed the sentinel's string value as a
   new unchecked JSON document, allowing nested duplicate members to bypass the
   first pass and collapse with last-value-wins semantics.
+- Structural preflight also rejects the private Number sentinel as a literal
+  object member. Genuine arbitrary-precision JSON numbers remain valid.
 
 - `HttpRequest::validate_transport` now rejects duplicate JSON object members
   recursively, including nested messages, tools, and provider options. The

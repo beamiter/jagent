@@ -5,6 +5,74 @@ measure provider generation speed, HTTP latency, terminal rendering, or total
 task completion time. Both implementations preserve the same byte budgets,
 protocol validation, and explicit command-review boundary.
 
+## 2026-12-02 terminal context serialization
+
+Selected terminal blocks now serialize directly from typed fields. Both
+release builds used Rust 1.97.1, the repository lockfile and one pinned Linux
+CPU. The table shows the median of 21 batches per variant through
+`agent_user_prompt`.
+
+| Terminal output fixture | Before | After | Time reduction |
+|---|---:|---:|---:|
+| Short output with Unicode text | 4.570 µs | 2.741 µs | 40.0% |
+| 49,000 bytes of plain output | 345.443 µs | 196.702 µs | 43.1% |
+| 64 KiB with controls, quotes and Unicode text | 2.556 ms | 1.896 ms | 25.8% |
+| Output with repeated closing delimiters | 267.792 µs | 234.058 µs | 12.6% |
+
+The complete composed prompts matched by SHA-256 in all four fixtures.
+
+## 2026-12-02 history role pruning
+
+History preparation removes a leading run of assistant turns before reversing
+the kept window. The benchmark ran the same reporting API over 40 short
+Unicode messages on the same pinned Linux CPU with Rust 1.97.1. Each value
+is the median of 21 batches of 18,000 preparations per build.
+
+| Role sequence | Before | After | Time reduction |
+|---|---:|---:|---:|
+| Assistant only | 5.307 µs | 4.018 µs | 24.3% |
+| 28 assistant turns before the first user turn | 5.331 µs | 4.516 µs | 15.3% |
+| Alternating user and assistant turns | 4.643 µs | 4.690 µs | −1.0% |
+
+Retained messages and history accounting matched in all three comparisons.
+
+## 2026-12-02 session prompt rendering
+
+Retained turns now write directly into the final prompt buffer. The two
+release builds differed only in session rendering and used Rust 1.97.1, the
+repository lockfile and the same pinned Linux CPU.
+
+| Session fixture | Before | After | Time reduction |
+|---|---:|---:|---:|
+| 5 short dialogues with a command observation | 3.200 µs | 1.028 µs | 67.9% |
+| 60 dialogues with mixed terminal evidence and compacted history | 53.709 µs | 47.963 µs | 10.7% |
+| 18 dialogues with quote, control and Unicode characters in replies | 75.220 µs | 68.111 µs | 9.5% |
+| One 16,240-byte Unicode user instruction | 1.610 µs | 0.723 µs | 55.1% |
+
+The table reports medians over 21 batches per variant. Each batch rendered
+the same session 2,000–16,000 times. Process order was before/after/after/
+before/before/after. Both Text and NativeTools prompts matched by SHA-256 in
+each fixture, including the omission markers and closing instructions.
+
+## 2026-12-02 history elision comparison
+
+The updated history fitter reuses JSON byte counts for unchanged portions of
+each candidate sample. Both release builds used Rust 1.97.1 and the repository
+lockfile on the same pinned Linux CPU. The before and after builds differed
+only in the history-fitting source and its tests.
+
+| Request history | Before | After | Time reduction |
+|---|---:|---:|---:|
+| 40 turns × 5,320 bytes, redaction disabled | 0.815 ms | 0.811 ms | 0.5% |
+| Same history, default redaction enabled | 1.455 ms | 1.456 ms | −0.1% |
+| One 192 KiB escape-heavy turn, redaction disabled | 3.015 ms | 2.358 ms | 21.8% |
+
+The table reports the median of 21 batches per build. Each batch prepared 120
+requests, using the existing [`bench_requests` example](../examples/bench_requests.rs).
+The processes ran before/after/after/before/before/after. The fitting tests
+compare the retained sample and encoded size against exhaustive Serde JSON
+measurements across UTF-8 boundaries and both sides of the elision marker.
+
 ## 2026-10-26 comparison
 
 Baseline: `d5492320686879c8b92106d2e31e4293ff125a5a`.

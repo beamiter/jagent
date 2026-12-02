@@ -1,21 +1,54 @@
 //! Byte-bounded, UTF-8-safe text sampling shared by every module.
 
+pub(crate) const ELISION_MARKER: &str = "\n\n… [bytes elided] …\n\n";
+
 /// Keep the head and tail of `text` within `max_bytes`, eliding the middle.
 /// Never splits a UTF-8 character.
 pub(crate) fn elide_middle(text: &str, max_bytes: usize) -> String {
+    elided_parts(text, max_bytes).concat()
+}
+
+/// Return the same sample as borrowed slices for wire-size accounting.
+pub(crate) fn elided_parts(text: &str, max_bytes: usize) -> [&str; 3] {
     if text.len() <= max_bytes {
-        return text.to_string();
+        return [text, "", ""];
     }
-    const MARKER: &str = "\n\n… [bytes elided] …\n\n";
-    let retained_budget = max_bytes.saturating_sub(MARKER.len());
+    let retained_budget = max_bytes.saturating_sub(ELISION_MARKER.len());
     if retained_budget == 0 {
-        return text[..floor_char_boundary(text, max_bytes)].to_string();
+        return [&text[..floor_char_boundary(text, max_bytes)], "", ""];
     }
     let head_budget = retained_budget / 2;
     let tail_budget = retained_budget.saturating_sub(head_budget);
     let head_end = floor_char_boundary(text, head_budget);
     let tail_start = ceil_char_boundary(text, text.len().saturating_sub(tail_budget));
-    format!("{}{MARKER}{}", &text[..head_end], &text[tail_start..])
+    [&text[..head_end], ELISION_MARKER, &text[tail_start..]]
+}
+
+/// Find the largest raw sample budget accepted by monotone wire-size checks.
+pub(crate) fn fitting_elision_limit(mut high: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
+    if fits(high) {
+        return high;
+    }
+    // The first split sample adds a marker but can omit expensive bytes. Test
+    // that jump separately, then search only one monotone range.
+    let marker = ELISION_MARKER.len();
+    let mut low = 0;
+    if high > marker {
+        if fits(marker + 1) {
+            low = marker + 1;
+        } else {
+            high = marker;
+        }
+    }
+    while low < high {
+        let middle = low + (high - low).div_ceil(2);
+        if fits(middle) {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    low
 }
 
 pub(crate) fn floor_char_boundary(text: &str, mut index: usize) -> usize {

@@ -15,13 +15,88 @@
 //! surrounding token context legible for the model, distinctive enough to
 //! survive copy/paste through the AI panel back to the user.
 
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::OnceLock;
+
+const PRIVATE_KEY_REPLACEMENT: &str = "[REDACTED:private-key]";
+
+macro_rules! credential_setting_name {
+    () => {
+        r"\b(?:AWS_SESSION_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|SLACK_TOKEN|NPM_TOKEN|HF_TOKEN|HUGGING_FACE_HUB_TOKEN|GOOGLE_API_KEY|STRIPE_SECRET_KEY|AZURE_CLIENT_SECRET|CLOUDFLARE_API_TOKEN|(?:[A-Z][A-Z0-9_]*_)?(?:PASSWORD|PASSWD|CLIENT_SECRET|SECRET_KEY|API_KEY|ACCESS_TOKEN|REFRESH_TOKEN|PRIVATE_TOKEN)|[A-Z][A-Z0-9_]*_(?:SECRET|TOKEN))\b"
+    };
+}
+
+const SHELL_CREDENTIAL_START: &str = concat!(r"(?i)", credential_setting_name!(), "=");
+const SHELL_CREDENTIAL_VALUE: &str = concat!(
+    r#"\A(?P<head>(?:\\[^\r\n]|\[REDACTED:[a-z0-9-]+\]|[^\s"'\\,;|&<>(){}\[\]]|""|'')*)"#,
+    r#"(?:"(?:\\[^\r\n]|[^"\\\r\n])+"|'[^'\r\n]+')"#,
+    r#"(?P<tail>(?:\\[^\r\n]|\[REDACTED:[a-z0-9-]+\]|[^\s"'\\,;|&<>(){}\[\]]|"(?:\\[^\r\n]|[^"\\\r\n])*"|'[^'\r\n]*')*)"#
+);
+
+// Earlier provider rules can redact a segment of a longer framed value.
+// Match remaining alphanumeric content on either side of a marker, while
+// preserving the provider's marker when it already covers the whole value.
+macro_rules! framed_credential {
+    ($prefix:literal, $character:literal, $min_len:literal $(,)?) => {
+        concat!(
+            $prefix,
+            "(?:(?:",
+            $character,
+            "*[A-Za-z0-9]",
+            $character,
+            r"*\[REDACTED:[a-z0-9-]+\]|(?:\[REDACTED:[a-z0-9-]+\])+",
+            $character,
+            "*[A-Za-z0-9])(?:",
+            $character,
+            r"|\[REDACTED:[a-z0-9-]+\])*|",
+            $character,
+            "{",
+            $min_len,
+            ",})",
+        )
+    };
+}
 
 struct SecretPattern {
     replacement: &'static str,
     regex: Regex,
+}
+
+struct SecretPatterns {
+    sources: &'static [(&'static str, &'static str)],
+    ascii_precheck: OnceLock<Option<RegexSet>>,
+    ordered: OnceLock<Vec<SecretPattern>>,
+}
+
+impl SecretPatterns {
+    fn ascii_may_match(&self, input: &str) -> bool {
+        self.ascii_precheck
+            .get_or_init(|| {
+                RegexSet::new(
+                    self.sources
+                        .iter()
+                        .map(|&(_, pattern)| pattern)
+                        .chain([SHELL_CREDENTIAL_START]),
+                )
+                .ok()
+            })
+            .as_ref()
+            .is_none_or(|set| set.is_match(input))
+    }
+
+    fn ordered(&self) -> &[SecretPattern] {
+        self.ordered.get_or_init(|| {
+            self.sources
+                .iter()
+                .map(|(replacement, pattern)| SecretPattern {
+                    replacement,
+                    regex: Regex::new(pattern).expect("redact pattern compiles"),
+                })
+                .collect()
+        })
+    }
 }
 
 /// Each pattern carries a regex replacement. Most replace the entire match;
@@ -29,8 +104,8 @@ struct SecretPattern {
 /// captures so logs remain useful after scrubbing. Order is significant: the
 /// specific token formats run before the generic bearer-header rule, and PEM
 /// blocks come first so their complete multi-line body is removed.
-fn patterns() -> &'static [SecretPattern] {
-    static CELL: OnceLock<Vec<SecretPattern>> = OnceLock::new();
+fn patterns() -> &'static SecretPatterns {
+    static CELL: OnceLock<SecretPatterns> = OnceLock::new();
     CELL.get_or_init(|| {
         let pats: &[(&str, &str)] = &[
             // PEM private key block (any flavor): RSA, EC, OPENSSH, plain
@@ -38,11 +113,11 @@ fn patterns() -> &'static [SecretPattern] {
             // provider budgets frequently truncate output in the middle of a
             // key, which must not turn redaction off for the leaked prefix.
             (
-                "[REDACTED:private-key]",
+                PRIVATE_KEY_REPLACEMENT,
                 r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)",
             ),
             (
-                "[REDACTED:private-key]",
+                PRIVATE_KEY_REPLACEMENT,
                 r"(?s)-----BEGIN PGP PRIVATE KEY BLOCK-----.*?(?:-----END PGP PRIVATE KEY BLOCK-----|\z)",
             ),
             // AWS access key ids (long-lived + STS). Format is fixed.
@@ -117,15 +192,21 @@ fn patterns() -> &'static [SecretPattern] {
             // precedes the generic setting rule so URL framing wins.
             (
                 "${prefix}[REDACTED:url-query-secret]",
-                r"(?i)(?P<prefix>[?&#](?:access_token|refresh_token|auth_token|api_key|apikey|token|signature|sig|x-amz-signature|x-goog-signature)=)[A-Za-z0-9._~+/%=\-]{8,}",
+                framed_credential!(
+                    r"(?i)(?P<prefix>[?&#](?:access_token|refresh_token|auth_token|api_key|apikey|token|signature|sig|x-amz-signature|x-goog-signature)=)",
+                    r"[A-Za-z0-9._~+/%=\-]",
+                    "8",
+                ),
             ),
-            // Explicit credential settings are high-confidence even when the
-            // quoted value contains spaces or punctuation. Match escaped
-            // quote pairs as one unit so a JSON/shell escape cannot redact
-            // only the prefix and leave the rest of the secret behind.
+            // An explicit setting can use a quoted JSON, YAML, or shell value.
+            // Match escaped quote pairs as part of the value.
             (
                 "${name}=[REDACTED:credential]",
-                r#"(?i)["']?(?P<name>\b(?:AWS_SESSION_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|SLACK_TOKEN|NPM_TOKEN|HF_TOKEN|HUGGING_FACE_HUB_TOKEN|GOOGLE_API_KEY|STRIPE_SECRET_KEY|AZURE_CLIENT_SECRET|CLOUDFLARE_API_TOKEN|(?:[A-Z][A-Z0-9_]*_)?(?:PASSWORD|PASSWD|CLIENT_SECRET|SECRET_KEY|API_KEY|ACCESS_TOKEN|REFRESH_TOKEN|PRIVATE_TOKEN)|[A-Z][A-Z0-9_]*_(?:SECRET|TOKEN))\b)["']?[ \t]*[=:][ \t]*(?:"(?:\\.|[^"\\\r\n])+"|'(?:\\.|[^'\\\r\n])+')"#,
+                concat!(
+                    r#"(?i)["']?(?P<name>"#,
+                    credential_setting_name!(),
+                    r#")["']?[ \t]*[=:][ \t]*(?:"(?:\\.|[^"\\\r\n])+"|'(?:\\.|[^'\\\r\n])+')"#
+                ),
             ),
             // Explicit well-known secret settings catch new provider token
             // formats without treating every long opaque string as a secret.
@@ -153,7 +234,11 @@ fn patterns() -> &'static [SecretPattern] {
             // ordinary command output untouched.
             (
                 "${scheme} [REDACTED:bearer-token]",
-                r"(?i)(?P<scheme>\bbearer)[ \t]+[A-Za-z0-9._~+/=-]{16,}",
+                framed_credential!(
+                    r"(?i)(?P<scheme>\bbearer)[ \t]+",
+                    r"[A-Za-z0-9._~+/=-]",
+                    "16",
+                ),
             ),
             // Basic auth is explicit authentication framing around a
             // base64-encoded username/password pair. Preserve the scheme but
@@ -166,28 +251,52 @@ fn patterns() -> &'static [SecretPattern] {
             // behind an explicit header name to avoid redacting prose.
             (
                 "${prefix}[REDACTED:authorization-credential]",
-                r"(?i)(?P<prefix>\bauthorization[ \t]*:[ \t]*(?:token|api[-_]?key)[ \t]+)[A-Za-z0-9._~+/=\-]{16,}",
+                framed_credential!(
+                    r"(?i)(?P<prefix>\bauthorization[ \t]*:[ \t]*(?:token|api[-_]?key)[ \t]+)",
+                    r"[A-Za-z0-9._~+/=\-]",
+                    "16",
+                ),
             ),
             (
                 "${prefix}[REDACTED:api-key]",
-                r"(?i)(?P<prefix>\b(?:x-api-key|api-key)[ \t]*:[ \t]*)[A-Za-z0-9._~+/=\-]{16,}",
+                framed_credential!(
+                    r"(?i)(?P<prefix>\b(?:x-api-key|api-key)[ \t]*:[ \t]*)",
+                    r"[A-Za-z0-9._~+/=\-]",
+                    "16",
+                ),
             ),
         ];
-        pats.iter()
-            .map(|(replacement, pattern)| SecretPattern {
-                replacement,
-                regex: Regex::new(pattern).expect("redact pattern compiles"),
-            })
-            .collect()
+        SecretPatterns {
+            sources: pats,
+            ascii_precheck: OnceLock::new(),
+            ordered: OnceLock::new(),
+        }
     })
 }
 
-/// Walk the input through every pattern, replacing matches with
-/// `[REDACTED:<kind>]` and borrowing the original text when nothing matched.
-/// This is the allocation-aware entry point for request preparation pipelines.
+/// Replace high-confidence secrets with `[REDACTED:<kind>]` and borrow
+/// unchanged input.
+///
+/// Complete bounded sections appended by the prompt builders are scrubbed
+/// as decoded fields. Changed sections are encoded again and the composed
+/// prompt is kept within its wire budget. Other text uses the plain patterns.
 pub fn redact_secrets_cow(input: &str) -> Cow<'_, str> {
-    let mut current = Cow::Borrowed(input);
-    for pattern in patterns() {
+    crate::prompt::redact_composed_user_prompt(input).map_or_else(
+        || redact_plain_secrets_cow(input),
+        |(redacted, _, _)| redacted,
+    )
+}
+
+pub(crate) fn redact_plain_secrets_cow(input: &str) -> Cow<'_, str> {
+    let patterns = patterns();
+    // One negative scan can skip all replacements for clean ASCII. Unicode
+    // boundaries can make a combined scan slower, so keep the ordered path
+    // for non-ASCII input and for every candidate the precheck finds.
+    if input.is_ascii() && !patterns.ascii_may_match(input) {
+        return Cow::Borrowed(input);
+    }
+    let mut current = redact_compound_shell_credentials(input);
+    for pattern in patterns.ordered() {
         if pattern.regex.is_match(&current) {
             current = Cow::Owned(
                 pattern
@@ -198,6 +307,122 @@ pub fn redact_secrets_cow(input: &str) -> Cow<'_, str> {
         }
     }
     current
+}
+
+fn redact_compound_shell_credentials(input: &str) -> Cow<'_, str> {
+    static START: OnceLock<Regex> = OnceLock::new();
+    static VALUE: OnceLock<Regex> = OnceLock::new();
+    let starts = START.get_or_init(|| {
+        Regex::new(SHELL_CREDENTIAL_START).expect("shell credential name pattern compiles")
+    });
+    let value = VALUE.get_or_init(|| {
+        Regex::new(SHELL_CREDENTIAL_VALUE).expect("shell credential value pattern compiles")
+    });
+    let mut output = None;
+    let mut copied = 0;
+    let mut scanned = 0;
+    let mut quote = None;
+    let mut escaped = false;
+    for setting in starts.find_iter(input) {
+        if setting.start() < copied {
+            continue;
+        }
+        // Only extend a bare assignment. An enclosing quote may belong to
+        // JSON, YAML, or another shell word and must keep its original role.
+        for byte in input.as_bytes()[scanned..setting.start()].iter().copied() {
+            if matches!(byte, b'\n' | b'\r') {
+                quote = None;
+                escaped = false;
+            } else if !std::mem::take(&mut escaped) {
+                match quote {
+                    Some(open) if byte == open => quote = None,
+                    Some(b'\'') => {}
+                    _ if byte == b'\\' => escaped = true,
+                    None if matches!(byte, b'\'' | b'"') => quote = Some(byte),
+                    _ => {}
+                }
+            }
+        }
+        scanned = setting.start();
+        let word_start = input[..scanned]
+            .chars()
+            .next_back()
+            .is_none_or(|previous| previous.is_whitespace() || ";|&()<>".contains(previous));
+        if !word_start || quote.is_some() || escaped {
+            continue;
+        }
+        let Some(parts) = value.captures(&input[setting.end()..]) else {
+            continue;
+        };
+        if parts["head"].is_empty() && parts["tail"].is_empty() {
+            continue;
+        }
+        let sanitized = output.get_or_insert_with(|| String::with_capacity(input.len()));
+        sanitized.push_str(&input[copied..setting.end()]);
+        sanitized.push_str("[REDACTED:credential]");
+        copied = setting.end() + parts[0].len();
+    }
+    output.map_or(Cow::Borrowed(input), |mut sanitized| {
+        sanitized.push_str(&input[copied..]);
+        Cow::Owned(sanitized)
+    })
+}
+
+/// Scrub private keys crossing physical lines before redacting structured
+/// records separately. Masking their byte ranges hides encoded key markers
+/// inside records, while a key that started in plain text can still consume
+/// a whole record that appears inside that key's body.
+pub(crate) fn redact_private_keys_outside(
+    input: &str,
+    mut records: impl Iterator<Item = Range<usize>>,
+) -> Cow<'_, str> {
+    if !input.contains("-----BEGIN ") {
+        return Cow::Borrowed(input);
+    }
+    let Some(first) = records.next() else {
+        return Cow::Borrowed(input);
+    };
+    let mut masked = input.as_bytes().to_vec();
+    for range in std::iter::once(first).chain(records) {
+        masked[range].fill(b' ');
+    }
+
+    let mut removed: Vec<Range<usize>> = Vec::new();
+    for pattern in patterns()
+        .ordered()
+        .iter()
+        .take_while(|pattern| pattern.replacement == PRIVATE_KEY_REPLACEMENT)
+    {
+        let projected = std::str::from_utf8(&masked).expect("record masks preserve UTF-8");
+        let start = removed.len();
+        removed.extend(
+            pattern
+                .regex
+                .find_iter(projected)
+                .map(|found| found.range()),
+        );
+        // Keep original offsets while preserving rule order. A later key
+        // regex cannot see any delimiters removed by an earlier rule.
+        for range in &removed[start..] {
+            masked[range.clone()].fill(b' ');
+        }
+    }
+    if removed.is_empty() {
+        return Cow::Borrowed(input);
+    }
+
+    removed.sort_unstable_by_key(|range| range.start);
+    let mut output = String::with_capacity(input.len());
+    let mut consumed = 0;
+    for range in removed {
+        if range.start >= consumed {
+            output.push_str(&input[consumed..range.start]);
+            output.push_str(PRIVATE_KEY_REPLACEMENT);
+        }
+        consumed = consumed.max(range.end);
+    }
+    output.push_str(&input[consumed..]);
+    Cow::Owned(output)
 }
 
 /// Owned compatibility wrapper around [`redact_secrets_cow`].
@@ -217,6 +442,33 @@ mod tests {
         let s = "the quick brown fox 1234567890 deadbeefcafef00d";
         assert!(matches!(redact_secrets_cow(s), Cow::Borrowed(value) if value == s));
         assert_eq!(redact_secrets(s), s);
+    }
+
+    #[test]
+    fn precheck_preserves_ordered_redaction_and_unicode_boundaries() {
+        let clean_ascii = r#"compiler output from "src/module.rs" with a \ delimited path"#;
+        assert!(!patterns().ascii_may_match(clean_ascii));
+        assert!(matches!(redact_secrets_cow(clean_ascii), Cow::Borrowed(_)));
+
+        let payload = concat!(
+            "Authorization: Bearer ghp_abcdefghijklmnopqrstuvwxyzABCDEFGHIJ ",
+            r#"{"DB_PASSWORD":"example \"quoted\" value"}"#
+        );
+        let scrubbed = concat!(
+            "Authorization: Bearer [REDACTED:github-token] ",
+            "{DB_PASSWORD=[REDACTED:credential]}"
+        );
+        assert!(patterns().ascii_may_match(payload));
+        assert_eq!(redact_secrets_cow(payload), scrubbed);
+        assert_eq!(
+            redact_secrets_cow(&format!("路径 {payload}")),
+            format!("路径 {scrubbed}")
+        );
+        let embedded_in_word = "前ghp_abcdefghijklmnopqrstuvwxyzABCDEFGHIJ後";
+        assert!(matches!(
+            redact_secrets_cow(embedded_in_word),
+            Cow::Borrowed(_)
+        ));
     }
 
     #[test]
@@ -335,6 +587,60 @@ mod tests {
         // CLI arguments that merely happen to follow the word "bearer".
         let safe = "document bearer abc123";
         assert_eq!(redact_secrets(safe), safe);
+    }
+
+    #[test]
+    fn redacts_framed_credentials_after_a_provider_rule_matches_one_segment() {
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        for value in [
+            format!("{token}.synthetic-tail"),
+            format!("synthetic-prefix.{token}"),
+            format!("synthetic-prefix.{token}.synthetic-tail"),
+        ] {
+            let input = format!(
+                "Authorization: Bearer {value}\nhttps://example.test/?token={value}&keep=1"
+            );
+            let expected = concat!(
+                "Authorization: Bearer [REDACTED:bearer-token]\n",
+                "https://example.test/?token=[REDACTED:url-query-secret]&keep=1"
+            );
+            assert_eq!(redact_secrets_cow(&input), expected);
+            assert!(matches!(redact_secrets_cow(expected), Cow::Borrowed(_)));
+        }
+
+        let complete =
+            format!("Authorization: Bearer {token}\nhttps://example.test/?token={token}&keep=1");
+        assert_eq!(
+            redact_secrets_cow(&complete),
+            concat!(
+                "Authorization: Bearer [REDACTED:github-token]\n",
+                "https://example.test/?token=[REDACTED:github-token]&keep=1"
+            )
+        );
+        assert_eq!(
+            redact_secrets_cow(&format!("Authorization: Bearer {token}.")),
+            "Authorization: Bearer [REDACTED:github-token]."
+        );
+    }
+
+    #[test]
+    fn redacts_composite_credentials_in_explicit_key_headers() {
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let authorization = "[REDACTED:authorization-credential]";
+        for (header, replacement) in [
+            ("Authorization: Token ", authorization),
+            ("Authorization: Api-Key ", authorization),
+            ("x-api-key: ", "[REDACTED:api-key]"),
+        ] {
+            assert_eq!(
+                redact_secrets_cow(&format!("{header}{token}.synthetic-tail")),
+                format!("{header}{replacement}")
+            );
+            assert_eq!(
+                redact_secrets_cow(&format!("{header}{token}")),
+                format!("{header}[REDACTED:github-token]")
+            );
+        }
     }
 
     #[test]
@@ -480,6 +786,68 @@ mod tests {
         ] {
             assert_eq!(redact_secrets(safe), safe);
         }
+    }
+
+    #[test]
+    fn redacts_complete_compound_credential_assignments() {
+        for assignment in [
+            r#"DB_PASSWORD='fixture'"'"'private-suffix'"#,
+            r"DB_PASSWORD='fixture'\''private-suffix'",
+            r#"DB_PASSWORD=fixture"private suffix"-continuation"#,
+            r#"DB_PASSWORD="fixture secret"suffix"#,
+            r#"DB_PASSWORD='fixture'" private suffix""#,
+            r#"DB_PASSWORD=sk-proj-syntheticfixtureABCDEFGHIJKLMNOPQRSTUVWXYZ"private suffix""#,
+        ] {
+            let input = format!("export {assignment}; printf 'keep this argument'");
+            assert_eq!(
+                redact_secrets_cow(&input),
+                "export DB_PASSWORD=[REDACTED:credential]; printf 'keep this argument'"
+            );
+        }
+
+        let quoted_json = r#"{"command":"export DB_PASSWORD='fixture'","safe":"keep"}"#;
+        let redacted = redact_secrets_cow(quoted_json);
+        let redacted: serde_json::Value = serde_json::from_str(&redacted).unwrap();
+        assert_eq!(
+            redacted["command"],
+            "export DB_PASSWORD=[REDACTED:credential]"
+        );
+        assert_eq!(redacted["safe"], "keep");
+        assert_eq!(
+            redact_secrets_cow(
+                r#"printf "%s" "set DB_PASSWORD='first'"; DB_PASSWORD='fixture'"suffix"; printf "keep""#
+            ),
+            r#"printf "%s" "set DB_PASSWORD=[REDACTED:credential]"; DB_PASSWORD=[REDACTED:credential]; printf "keep""#
+        );
+
+        use crate::{agent_user_prompt, prepare_agent_request, AgentProtocol, AgentRequestSpec};
+        use crate::{BlockContext, ChatConfig, EnvironmentMeta, Message, Provider, Role};
+
+        let terminal = BlockContext {
+            cmd: "print the synthetic fixture".into(),
+            output: r#"DB_PASSWORD='fixture'"'"'private-suffix'"#.into(),
+            cwd: None,
+            exit_code: 0,
+            truncated: false,
+        };
+        let history = [Message {
+            role: Role::User,
+            text: agent_user_prompt(
+                "Inspect this fixture.",
+                &EnvironmentMeta::default(),
+                Some(&terminal),
+            ),
+        }];
+        let prepared = prepare_agent_request(
+            &ChatConfig::new(Provider::Ollama),
+            AgentRequestSpec::new(&history, AgentProtocol::Text),
+        )
+        .unwrap();
+        assert!(prepared
+            .request
+            .body
+            .contains("DB_PASSWORD=[REDACTED:credential]"));
+        assert!(!prepared.request.body.contains("private-suffix"));
     }
 
     #[test]

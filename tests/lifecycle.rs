@@ -1,14 +1,374 @@
 //! Public-API integration coverage. Provider payloads and execution outcomes
 //! are local fixtures; these tests perform no network or process I/O.
 
+use jagent::prompt::{agent_user_prompt_tagged, user_prompt_with_block_context};
 use jagent::{
-    prepare_agent_request, AgentProtocol, AgentRequestSpec, AgentSession, AgentSessionSnapshot,
-    AgentState, ChatConfig, CommandExecutionOutcome, Message, ModelOutcome, ModelRequestError,
-    Provider, Role,
+    agent_user_prompt, prepare_agent_request, AgentProtocol, AgentRequestSpec, AgentSession,
+    AgentSessionSnapshot, AgentSnapshotError, AgentState, BlockContext, ChatConfig,
+    CommandExecutionFailure, CommandExecutionOutcome, EnvironmentMeta, GitMeta, HistoryReport,
+    Message, ModelOutcome, ModelRequestError, ParseError, ProposalId, ProposalStatus, Provider,
+    Role, SessionError, Turn, MAX_AGENT_SNAPSHOT_JSON_BYTES,
 };
 use serde_json::{json, Value};
 
 const COMMAND: &str = "printf '%s' '你好🦀'";
+
+fn provider_user_prompt(prompt: &str, redact: bool) -> (String, HistoryReport) {
+    let config = ChatConfig {
+        base_url: "http://127.0.0.1:11434".into(),
+        ..ChatConfig::new(Provider::Ollama)
+    };
+    let history = [Message {
+        role: Role::User,
+        text: prompt.into(),
+    }];
+    let spec = AgentRequestSpec::new(&history, AgentProtocol::Text);
+    let spec = if redact {
+        spec
+    } else {
+        spec.redact_secrets(false)
+    };
+    let prepared = prepare_agent_request(&config, spec).unwrap();
+    let body: Value = serde_json::from_str(&prepared.request.body).unwrap();
+    let message = &body["messages"][1];
+    assert_eq!(message["role"], "user");
+    (
+        message["content"].as_str().unwrap().to_owned(),
+        prepared.report.history,
+    )
+}
+
+fn prompt_context(prompt: &str, tag: &str) -> Value {
+    let (_, json) = prompt.split_once(&format!("\n<{tag}>\n")).unwrap();
+    let (json, _) = json.split_once(&format!("\n</{tag}>")).unwrap();
+    serde_json::from_str(json).unwrap()
+}
+
+#[test]
+fn default_redaction_preserves_framed_prompt_context() {
+    let instruction = "保留  原文。  ";
+    let tag = "fixture_environment";
+    let block = BlockContext {
+        cmd: "PASSWORD='block demo-tail'".into(),
+        output: "first line\nghp_abcdefghijklmnopqrstuvwxyz0123456789\n-----BEGIN PRIVATE KEY-----\nfake PEM bytes".into(),
+        cwd: Some("/tmp/</selected_block_context>".into()),
+        exit_code: 2,
+        truncated: false,
+    };
+    let environment = EnvironmentMeta {
+        cwd: "/tmp/</fixture_environment>".into(),
+        shell: r#"PASSWORD="fake demo-tail""#.into(),
+        os: "linux".into(),
+        git: Some(GitMeta {
+            branch: "main".into(),
+            dirty: true,
+            ahead: Some(2),
+            behind: None,
+        }),
+    };
+    let prompt = agent_user_prompt_tagged(instruction, &environment, Some(&block), tag);
+    let (sent, report) = provider_user_prompt(&prompt, true);
+    assert_eq!(sent.split_once("\n\n").unwrap().0, instruction);
+    assert_eq!(report.changed_history_turns, 1);
+    assert_eq!(report.elided_history_turns, 0);
+    assert_eq!(sent.matches("</selected_block_context>").count(), 1);
+    assert_eq!(sent.matches("</fixture_environment>").count(), 1);
+
+    let selected_block = prompt_context(&sent, "selected_block_context");
+    assert_eq!(
+        selected_block,
+        json!({
+            "command": "PASSWORD=[REDACTED:credential]",
+            "output": "first line\n[REDACTED:github-token]\n[REDACTED:private-key]",
+            "cwd": block.cwd,
+            "exit_code": 2,
+            "output_truncated": false,
+        })
+    );
+    assert_eq!(
+        prompt_context(&sent, tag),
+        json!({
+            "cwd": environment.cwd,
+            "shell": "PASSWORD=[REDACTED:credential]",
+            "os": "linux",
+            "git": {"branch": "main", "dirty": true, "ahead": 2, "behind": null},
+        })
+    );
+
+    let (unredacted, report) = provider_user_prompt(&prompt, false);
+    assert_eq!(unredacted, prompt);
+    assert_eq!(report.changed_history_turns, 0);
+
+    let block_only = user_prompt_with_block_context(instruction, Some(&block));
+    let (sent, _) = provider_user_prompt(&block_only, true);
+    assert_eq!(
+        prompt_context(&sent, "selected_block_context"),
+        selected_block
+    );
+}
+
+#[test]
+fn default_redaction_preserves_replayed_actions_and_later_context() {
+    let mut session = AgentSession::new(4);
+    session.submit_user("Find the setting.").unwrap();
+    let reply = json!({
+        "action": "say",
+        "message": "PASSWORD=\"fake say-tail\"\nghp_abcdefghijklmnopqrstuvwxyz0123456789\n-----BEGIN PRIVATE KEY-----\nfake replay key body",
+    });
+    session.accept_model_reply(&reply.to_string()).unwrap();
+    session.submit_user("Suggest a review command.").unwrap();
+    let ModelOutcome::Proposal { id, .. } = session
+        .accept_model_reply(
+            r#"{"action":"run","command":"PASSWORD='fake command-tail' printf review"}"#,
+        )
+        .unwrap()
+    else {
+        panic!("expected a proposal");
+    };
+    session
+        .reject_with_feedback(id, "Continue without running commands.")
+        .unwrap();
+
+    let tag = "fixture_environment";
+    let prompt = agent_user_prompt_tagged(
+        &session.build_user_prompt(),
+        &EnvironmentMeta::default(),
+        None,
+        tag,
+    );
+    let (sent, report) = provider_user_prompt(&prompt, true);
+    let actions: Vec<Value> = sent
+        .lines()
+        .filter_map(|line| line.strip_prefix("Assistant: "))
+        .map(|action| serde_json::from_str(action).unwrap())
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            json!({
+                "action": "say",
+                "message": "PASSWORD=[REDACTED:credential]\n[REDACTED:github-token]\n[REDACTED:private-key]",
+            }),
+            json!({
+                "action": "run",
+                "command": "PASSWORD=[REDACTED:credential] printf review",
+            }),
+        ]
+    );
+    assert!(sent.contains("[user rejected this proposal]"));
+    assert!(sent.contains("\n\nUser: Continue without running commands.\n\n"));
+    assert_eq!(prompt_context(&sent, tag), prompt_context(&prompt, tag));
+    assert_eq!(report.changed_history_turns, 1);
+    assert_eq!(report.elided_history_turns, 0);
+    assert_eq!(provider_user_prompt(&prompt, false).0, prompt);
+}
+
+#[test]
+fn free_text_pem_redaction_ignores_replay_lookalikes_inside_the_key() {
+    let text = concat!(
+        "Review the remaining note.\n",
+        "-----BEGIN PRIVATE KEY-----\n",
+        "first fake key line\n",
+        r#"Assistant: {"action":"say","message":"-----END PRIVATE KEY-----"}"#,
+        "\nlast fake key line\n",
+        "-----END PRIVATE KEY-----\n",
+        "Keep this plain text."
+    );
+    let session_prompt = |text: &str| {
+        let mut session = AgentSession::new(4);
+        session.submit_user(text).unwrap();
+        session.build_user_prompt()
+    };
+    let prompt = session_prompt(text);
+    let (sent, report) = provider_user_prompt(&prompt, true);
+    assert_eq!(
+        provider_user_prompt(text, true).0,
+        "Review the remaining note.\n[REDACTED:private-key]\nKeep this plain text."
+    );
+    assert_eq!(
+        sent,
+        concat!(
+            "User: Review the remaining note.\n[REDACTED:private-key]\nKeep this plain text.",
+            "\n\nReply with exactly one JSON object from the protocol; no markdown."
+        )
+    );
+    assert_eq!(report.changed_history_turns, 1);
+    assert_eq!(provider_user_prompt(&prompt, false).0, prompt);
+
+    let (unterminated, _) = text.split_once("\n-----END PRIVATE KEY-----\n").unwrap();
+    assert_eq!(
+        provider_user_prompt(&session_prompt(unterminated), true).0,
+        "User: Review the remaining note.\n[REDACTED:private-key]"
+    );
+}
+
+#[test]
+fn redaction_growth_budgets_the_prompt_without_cutting_context_json() {
+    let instruction = format!("开始{}结束", "\0".repeat(64 * 1024));
+    let block = BlockContext {
+        cmd: "print configuration".into(),
+        output: "PASSWORD='x',".repeat(4500),
+        cwd: None,
+        exit_code: 0,
+        truncated: false,
+    };
+    let prompt = agent_user_prompt(&instruction, &EnvironmentMeta::default(), Some(&block));
+    let (sent, report) = provider_user_prompt(&prompt, true);
+
+    assert_eq!(report.changed_history_turns, 1);
+    assert_eq!(report.elided_history_turns, 1);
+    assert!(report.sent_history_json_bytes <= jagent::provider::MAX_REQUEST_HISTORY_BYTES);
+    let sent_instruction = sent.split_once("\n\nThe JSON below").unwrap().0;
+    assert!(sent_instruction.starts_with("开始"));
+    assert!(sent_instruction.ends_with("结束"));
+    let selected_block = prompt_context(&sent, "selected_block_context");
+    let output = selected_block["output"].as_str().unwrap();
+    assert!(output.starts_with("PASSWORD=[REDACTED:credential],"));
+    assert!(!output.contains("'x'"));
+    assert_eq!(selected_block["output_truncated"], true);
+    assert_eq!(
+        prompt_context(&sent, "agent_environment"),
+        prompt_context(&prompt, "agent_environment"),
+    );
+}
+
+#[test]
+fn session_prompt_budget_preserves_the_latest_user_turn() {
+    let mut session = AgentSession::new(4);
+    session.submit_user("Summarize the old log.").unwrap();
+    let long_reply = json!({"action": "say", "message": "a".repeat(16 * 1024)});
+    session.accept_model_reply(&long_reply.to_string()).unwrap();
+    session.submit_user("Record the previous status.").unwrap();
+    session
+        .accept_model_reply(r#"{"action":"say","message":"Status recorded."}"#)
+        .unwrap();
+
+    let beginning = "Do not change the installation. ";
+    let ending = "总结新日志。";
+    let filler = " ".repeat(16 * 1024 - beginning.len() - ending.len());
+    let instruction = format!("{beginning}{filler}{ending}");
+    session.submit_user(&instruction).unwrap();
+    assert!(!session.transcript_truncated());
+
+    let config = ChatConfig::new(Provider::Ollama);
+    let latest_turn = format!("User: {instruction}");
+    for (protocol, closing) in [
+        (
+            AgentProtocol::Text,
+            "Reply with exactly one JSON object from the protocol; no markdown.",
+        ),
+        (
+            AgentProtocol::NativeTools,
+            "Continue by calling exactly one tool: run, say, or done.",
+        ),
+    ] {
+        let history = [Message {
+            role: Role::User,
+            text: session.build_user_prompt_with(protocol),
+        }];
+        let prepared =
+            prepare_agent_request(&config, AgentRequestSpec::new(&history, protocol)).unwrap();
+        let body: Value = serde_json::from_str(&prepared.request.body).unwrap();
+        let sent = body["messages"][1]["content"].as_str().unwrap();
+        assert!(sent.len() <= 32 * 1024);
+        assert!(sent.lines().any(|line| line == latest_turn));
+        assert!(sent
+            .lines()
+            .any(|line| line == "[Agent activity was omitted by the prompt byte budget]"));
+        assert!(!sent.contains("[older Agent activity was omitted by the in-memory safety budget]"));
+        assert_eq!(sent.lines().last(), Some(closing));
+        for action in sent
+            .lines()
+            .filter_map(|line| line.strip_prefix("Assistant: "))
+        {
+            let action: Value =
+                serde_json::from_str(action).expect("retained action is complete JSON");
+            assert_eq!(action["action"], "say");
+        }
+    }
+}
+
+#[test]
+fn session_prompt_budget_keeps_execution_results_bound_to_the_approved_command() {
+    let instruction = "Read the diagnostic. ".to_owned() + &"a".repeat(16_000);
+    let evidence_marker = "fixture-command-result";
+    let evidence = format!("{evidence_marker} {}", "c".repeat(3_800));
+    for pair_fits in [false, true] {
+        let command = if pair_fits {
+            "printf '%s' ready".to_owned()
+        } else {
+            format!("printf '%s' '{}'", "b".repeat(15 * 1024))
+        };
+        for outcome in [
+            CommandExecutionOutcome::exited(0, &evidence),
+            CommandExecutionOutcome::failed(CommandExecutionFailure::TimedOut, &evidence),
+        ] {
+            let mut session = AgentSession::new(4);
+            if pair_fits {
+                // Make the full prompt overflow while the recent pair still fits.
+                session.submit_user("Summarize the old log.").unwrap();
+                let long_reply = json!({"action": "say", "message": "a".repeat(16 * 1024)});
+                session.accept_model_reply(&long_reply.to_string()).unwrap();
+            }
+            session.submit_user(&instruction).unwrap();
+            let reply = json!({"action": "run", "command": command}).to_string();
+            let ModelOutcome::Proposal { id, .. } = session.accept_model_reply(&reply).unwrap()
+            else {
+                panic!("expected one command proposal");
+            };
+            let approved = session.approve(id).unwrap();
+            session
+                .observe_execution(approved.proposal_id, outcome)
+                .unwrap();
+            assert_eq!(session.state(), AgentState::AwaitingModel);
+
+            let prompt = session.build_user_prompt();
+            let retained_command = prompt.contains(&command);
+            assert_eq!(
+                retained_command,
+                prompt.contains(evidence_marker),
+                "the result must stay with its approved command"
+            );
+            assert_eq!(retained_command, pair_fits);
+            if pair_fits {
+                let action = prompt
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Assistant: "))
+                    .unwrap();
+                let proposal: Value =
+                    serde_json::from_str(action).expect("retained action is complete JSON");
+                assert_eq!(proposal["command"], command);
+            }
+            let latest_turn = format!("User: {instruction}");
+            assert!(prompt.lines().any(|line| line == latest_turn));
+            assert!(prompt.len() <= 32 * 1024);
+            assert!(prompt.contains("[Agent activity was omitted by the prompt byte budget]"));
+        }
+    }
+}
+
+#[test]
+fn session_prompt_budget_keeps_recent_rejection_with_its_feedback() {
+    let mut session = AgentSession::new(4);
+    session.submit_user("Summarize the old log.").unwrap();
+    let long_reply = json!({"action": "say", "message": "a".repeat(16 * 1024)});
+    session.accept_model_reply(&long_reply.to_string()).unwrap();
+    session.submit_user("Show the current directory.").unwrap();
+    let ModelOutcome::Proposal { id, .. } = session
+        .accept_model_reply(r#"{"action":"run","command":"pwd"}"#)
+        .unwrap()
+    else {
+        panic!("expected one command proposal");
+    };
+    let beginning = "Use the path from the log. ";
+    let feedback = beginning.to_owned() + &"b".repeat(16 * 1024 - beginning.len());
+    session.reject_with_feedback(id, &feedback).unwrap();
+
+    let prompt = session.build_user_prompt();
+    let recent = format!("[user rejected this proposal]\n\nUser: {feedback}");
+    assert!(prompt.contains(&recent));
+    assert!(prompt.contains("[Agent activity was omitted by the prompt byte budget]"));
+}
 
 fn sse(frames: &[Value]) -> String {
     frames
@@ -193,4 +553,330 @@ fn all_provider_modes_preserve_review_recovery_and_request_identity() {
             }
         }
     }
+}
+
+#[test]
+fn persisted_execution_outcomes_survive_failed_model_retries() {
+    for execution_result in [
+        "the application exited before proposal #1's output was observed; its result is unknown",
+        "command execution for proposal #1 has an unknown result: the application exited before its output was observed; no normal exit status was available",
+    ] {
+        for truncated in [false, true] {
+            let mut transcript = Vec::new();
+            if !truncated {
+                transcript.push(json!({"User": "show current directory"}));
+                transcript.push(json!({"AssistantProposed": {
+                    "id": 1, "command": "pwd", "status": "Approved"
+                }}));
+            }
+            transcript.push(json!({"ProtocolError": execution_result}));
+            let encoded = json!({
+                "version": 1,
+                "transcript": transcript,
+                "transcript_truncated": truncated,
+                "state": "Ready",
+                "turns_used": 1,
+                "max_turns": 4,
+                "next_proposal_id": 2,
+            })
+            .to_string();
+            let mut session =
+                AgentSession::restore(AgentSessionSnapshot::from_json(&encoded).unwrap()).unwrap();
+
+            session.retry_model().unwrap();
+            let first_attempt = session.model_request_token().unwrap();
+            let first_failure = "command execution for proposal #20: proxy timed out";
+            session
+                .model_failed_for(&first_attempt, first_failure)
+                .unwrap();
+            assert!(!first_attempt.is_active());
+            let first_snapshot = session.snapshot().unwrap().to_json().unwrap();
+            let mut session = AgentSession::restore(
+                AgentSessionSnapshot::from_json(&first_snapshot).unwrap(),
+            )
+            .expect("a failed model retry preserves a restorable command outcome");
+
+            session.retry_model().unwrap();
+            let current = session.model_request_token().unwrap();
+            let before_stale = session.snapshot().unwrap().to_json().unwrap();
+            assert_eq!(
+                session.model_failed_for(&first_attempt, "late failure"),
+                Err(ModelRequestError::StaleRequest)
+            );
+            assert_eq!(session.snapshot().unwrap().to_json().unwrap(), before_stale);
+            assert!(current.is_active());
+            session
+                .model_failed_for(&current, "provider unavailable")
+                .unwrap();
+            assert_eq!(session.transcript().len(), transcript.len() + 1);
+            let prompt = session.build_user_prompt();
+            assert!(prompt.contains(execution_result));
+            assert!(prompt.contains("provider unavailable"));
+            assert!(!prompt.contains(first_failure));
+            assert!(AgentSession::restore(session.snapshot().unwrap()).is_ok());
+        }
+    }
+}
+
+fn accept_snapshot_fixture_proposal(session: &mut AgentSession) -> ProposalId {
+    let ModelOutcome::Proposal { id, .. } = session
+        .accept_model_reply(r#"{"action":"run","command":"pwd","thought":"inspect the path"}"#)
+        .unwrap()
+    else {
+        panic!("expected a proposal");
+    };
+    id
+}
+
+fn session_with_escape_heavy_history(max_turns: u32) -> AgentSession {
+    let mut session = AgentSession::new(max_turns);
+    let text = "\u{1}".repeat(12_000);
+    session.submit_user(&text).unwrap();
+    let id = accept_snapshot_fixture_proposal(&mut session);
+    let _ = session.approve(id).unwrap();
+    session.observe(id, 0, "/old/workspace").unwrap();
+    session
+        .accept_model_reply(r#"{"action":"say","message":"Path observed."}"#)
+        .unwrap();
+    for _ in 0..3 {
+        session.submit_user(&text).unwrap();
+        session
+            .accept_model_reply(r#"{"action":"say","message":"Input recorded."}"#)
+            .unwrap();
+    }
+    session
+}
+
+fn roundtrip_escape_heavy_snapshot(session: &AgentSession, next_id: u64) -> AgentSession {
+    let live = session.transcript().to_vec();
+    let state = session.state();
+    let live_json = serde_json::to_vec(&live).unwrap();
+    assert!(live_json.len() > MAX_AGENT_SNAPSHOT_JSON_BYTES);
+    assert!(!session.transcript_truncated());
+
+    let snapshot = session.snapshot().unwrap();
+    let encoded = snapshot.to_json().expect("encode a bounded history suffix");
+    assert!(encoded.len() <= MAX_AGENT_SNAPSHOT_JSON_BYTES);
+    let decoded = AgentSessionSnapshot::from_json(&encoded).unwrap();
+    assert!(decoded.transcript_truncated());
+    assert!(!decoded.transcript().is_empty());
+    assert!(decoded.transcript().len() < live.len());
+    assert!(live.ends_with(decoded.transcript()));
+    assert_eq!(decoded.transcript(), snapshot.transcript());
+    assert_eq!(decoded.state(), state);
+    assert_eq!(decoded.version(), 1);
+    assert_eq!(decoded.turns_used(), session.turns_used());
+    assert_eq!(decoded.max_turns(), session.max_turns());
+    assert_eq!(decoded.next_proposal_id(), next_id);
+    assert_eq!(session.state(), state);
+    assert_eq!(session.transcript(), live);
+    assert!(!session.transcript_truncated());
+
+    let mut oversized: Value = serde_json::from_str(&encoded).unwrap();
+    oversized["transcript"] = json!(live);
+    assert!(matches!(
+        AgentSessionSnapshot::from_json(&oversized.to_string()),
+        Err(AgentSnapshotError::TooLarge { .. })
+    ));
+    AgentSession::restore(decoded).unwrap()
+}
+
+#[test]
+fn escape_heavy_snapshots_preserve_review_execution_and_observation() {
+    let mut live = session_with_escape_heavy_history(8);
+    assert_eq!(
+        roundtrip_escape_heavy_snapshot(&live, 2).state(),
+        AgentState::Ready
+    );
+    live.submit_user("inspect the current path").unwrap();
+    let id = accept_snapshot_fixture_proposal(&mut live);
+    let restored = roundtrip_escape_heavy_snapshot(&live, 3);
+    assert_eq!(
+        restored.state(),
+        AgentState::AwaitingApproval { proposal_id: id }
+    );
+    let pending = restored.pending_proposal().unwrap();
+    assert_eq!(pending.id, id);
+    assert_eq!(pending.command, "pwd");
+
+    let _ = live.approve(id).unwrap();
+    let restored = roundtrip_escape_heavy_snapshot(&live, 3);
+    assert_eq!(restored.state(), AgentState::Ready);
+    assert!(matches!(
+        restored.transcript(),
+        [.., Turn::AssistantProposed { id: proposal, status: ProposalStatus::Approved, .. },
+            Turn::ProtocolError(message)] if *proposal == id && message.contains("unknown result")
+    ));
+
+    live.observe(id, 0, "/current/workspace").unwrap();
+    let restored = roundtrip_escape_heavy_snapshot(&live, 3);
+    assert_eq!(restored.state(), AgentState::AwaitingModel);
+    assert!(restored.model_request_token().unwrap().is_active());
+    assert!(matches!(
+        restored.transcript(),
+        [.., Turn::AssistantProposed { id: proposal, status: ProposalStatus::Approved, .. },
+            Turn::Observation { proposal_id, exit_code: 0, output_sample }]
+            if *proposal == id && *proposal_id == id && output_sample == "/current/workspace"
+    ));
+}
+
+#[test]
+fn escape_heavy_snapshots_preserve_final_rejection_feedback() {
+    let mut live = session_with_escape_heavy_history(6);
+    live.submit_user("make a final proposal").unwrap();
+    let id = accept_snapshot_fixture_proposal(&mut live);
+    let feedback = "\u{1}".repeat(16 * 1024);
+    live.reject_with_feedback(id, &feedback).unwrap();
+    let restored = roundtrip_escape_heavy_snapshot(&live, 3);
+    assert_eq!(restored.state(), AgentState::TurnLimitReached);
+    assert!(matches!(
+        restored.transcript(),
+        [.., Turn::AssistantProposed { id: proposal, status: ProposalStatus::Rejected, .. },
+            Turn::User(message)] if *proposal == id && message == &feedback
+    ));
+}
+
+#[test]
+fn proposal_identifier_exhaustion_keeps_live_snapshots_restorable() {
+    const LAST_ID: u64 = u64::MAX - 2;
+    const EXHAUSTED_COUNTER: u64 = u64::MAX - 1;
+    const RUN: &str = r#"{"action":"run","command":"pwd"}"#;
+
+    for max_turns in [2, 5] {
+        let wire = json!({"version": 1, "transcript": [{"User": "show the current path"}],
+            "transcript_truncated": false, "state": "AwaitingModel", "turns_used": 0,
+            "max_turns": max_turns, "next_proposal_id": LAST_ID})
+        .to_string();
+        let mut session =
+            AgentSession::restore(AgentSessionSnapshot::from_json(&wire).unwrap()).unwrap();
+        let id = accept_snapshot_fixture_proposal(&mut session);
+        assert_eq!(id.get(), LAST_ID);
+
+        let pending = session.snapshot().unwrap();
+        assert_eq!(pending.next_proposal_id(), EXHAUSTED_COUNTER);
+        let wire = pending.to_json().unwrap();
+        let mut session =
+            AgentSession::restore(AgentSessionSnapshot::from_json(&wire).unwrap()).unwrap();
+        assert_eq!(session.pending_proposal().unwrap().id, id);
+        let approved = session.approve(id).unwrap();
+        session
+            .observe(approved.proposal_id, 0, "/workspace")
+            .unwrap();
+
+        let attempt = session.model_request_token().unwrap();
+        assert!(matches!(
+            session.accept_model_reply_for(&attempt, RUN),
+            Err(ModelRequestError::Session(
+                SessionError::InvalidTransition {
+                    state: AgentState::AwaitingModel,
+                    ..
+                }
+            ))
+        ));
+        assert!(!attempt.is_active());
+        assert_eq!(session.turns_used(), 2);
+        assert!(session.pending_proposal().is_none());
+        assert!(
+            matches!(session.transcript().last(), Some(Turn::ProtocolError(message))
+            if message == "proposal identifier space is exhausted")
+        );
+
+        let wire = session.snapshot().unwrap().to_json().unwrap();
+        let mut session =
+            AgentSession::restore(AgentSessionSnapshot::from_json(&wire).unwrap()).unwrap();
+        if max_turns > 2 {
+            assert_eq!(session.state(), AgentState::Ready);
+            session.retry_model().unwrap();
+            assert!(matches!(
+                session.accept_model_reply(r#"{"action":"say","message":"Path observed."}"#),
+                Ok(ModelOutcome::Said(_))
+            ));
+            session.submit_user("finish the task").unwrap();
+            assert!(matches!(
+                session.accept_model_reply(r#"{"action":"done","message":"Complete."}"#),
+                Ok(ModelOutcome::Completed(_))
+            ));
+        } else {
+            assert_eq!(session.state(), AgentState::TurnLimitReached);
+        }
+        session.start_new_task().unwrap();
+        session.submit_user("show another path").unwrap();
+        assert_eq!(
+            session.snapshot().unwrap().next_proposal_id(),
+            EXHAUSTED_COUNTER
+        );
+        assert!(matches!(
+            session.accept_model_reply(RUN),
+            Err(SessionError::InvalidTransition { .. })
+        ));
+        assert_eq!(session.turns_used(), 1);
+        assert_eq!(session.state(), AgentState::Ready);
+    }
+}
+
+#[test]
+fn review_edits_check_session_and_proposal_before_validating_input() {
+    let mut session = AgentSession::new(8);
+    session
+        .submit_user("inspect the working directory")
+        .unwrap();
+    let first_id = accept_snapshot_fixture_proposal(&mut session);
+    session.reject(first_id).unwrap();
+
+    let request = session.model_request_token().unwrap();
+    let awaiting = session.snapshot().unwrap().to_json().unwrap();
+    assert!(matches!(
+        session.edit_and_approve(first_id, ""),
+        Err(SessionError::InvalidTransition {
+            state: AgentState::AwaitingModel,
+            ..
+        })
+    ));
+    assert!(matches!(
+        session.reject_with_feedback(first_id, ""),
+        Err(SessionError::InvalidTransition {
+            state: AgentState::AwaitingModel,
+            ..
+        })
+    ));
+    assert!(request.is_active());
+    assert_eq!(session.snapshot().unwrap().to_json().unwrap(), awaiting);
+
+    let current_id = accept_snapshot_fixture_proposal(&mut session);
+    let pending = session.snapshot().unwrap().to_json().unwrap();
+    let stale = SessionError::StaleProposal {
+        expected: current_id,
+        received: first_id,
+    };
+    assert_eq!(session.edit_and_approve(first_id, ""), Err(stale.clone()));
+    assert_eq!(session.reject_with_feedback(first_id, ""), Err(stale));
+    assert_eq!(
+        session.edit_and_approve(current_id, ""),
+        Err(SessionError::Protocol(ParseError::EmptyField("command")))
+    );
+    assert_eq!(
+        session.reject_with_feedback(current_id, ""),
+        Err(SessionError::EmptyUserMessage)
+    );
+    assert_eq!(session.pending_proposal().unwrap().command, "pwd");
+    assert_eq!(session.snapshot().unwrap().to_json().unwrap(), pending);
+    assert!(!request.is_active());
+    assert!(session.model_request_token().is_none());
+
+    let transcript = session.transcript().to_vec();
+    let turns_used = session.turns_used();
+    session.cancel();
+    assert_eq!(
+        session.edit_and_approve(current_id, ""),
+        Err(SessionError::Cancelled)
+    );
+    assert_eq!(
+        session.reject_with_feedback(current_id, ""),
+        Err(SessionError::Cancelled)
+    );
+    assert_eq!(session.state(), AgentState::Cancelled);
+    assert_eq!(session.transcript(), transcript);
+    assert_eq!(session.turns_used(), turns_used);
+    assert!(session.model_request_token().is_none());
+    assert!(session.pending_proposal().is_none());
 }

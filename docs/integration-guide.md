@@ -97,15 +97,34 @@ remain proposals until the session returns an `ApprovedCommand`.
 4. Put that text in the provider `Message` history.
 5. Call `prepare_agent_request` with `AgentRequestSpec::new`.
 
+When a session history exceeds its prompt budget, `build_user_prompt_with`
+keeps the newest retained user instruction whole. It fills the remaining
+space with recent complete turns and keeps approved proposals paired with
+their retained outcomes. A prompt marker reports omitted activity separately
+from the in-memory transcript retention marker.
+When terminal context is attached to a bounded session prompt, composition
+reserves room for the session and the bounded environment. Within the selected
+block, it reserves space for the command and working directory before sampling
+the beginning and end of the output. Both layers of JSON escaping count toward
+the provider message budget.
+
 The high-level specification uses the protocol-matched built-in prompt and
-high-confidence history redaction by default. Inspect
+high-confidence history redaction by default. Preparation redacts the decoded
+fields of replayed session actions and framed terminal context, then encodes
+changed fields as JSON. It can sample terminal fields again if a replacement
+increases their size. Inspect
 `PreparedAgentRequest::report` before sending:
 
-- `changed_history_turns` reports retained turns changed by redaction;
-- `elided_history_turns` reports retained turns shortened to a byte budget;
-- `omitted_history_turns` reports older turns dropped from the window;
+- `changed_history_turns` reports retained turns changed by redaction.
+- `elided_history_turns` reports retained turns shortened during request preparation.
+- `omitted_history_turns` reports older turns dropped from the window.
 - `request_body_bytes` lets the transport enforce an equal or tighter body
   policy without logging the body.
+
+Ordinary chat integrations calling `redact_secrets` or `redact_secrets_cow`
+also get decoded-field redaction for the prompt builders' canonical context.
+`PreparedHistory` debug formatting includes only the message count and the
+preparation report.
 
 The report contains counts and sizes, never the affected text. Disabling
 redaction or replacing the built-in system prompt is an explicit advanced
@@ -114,14 +133,22 @@ high-level redaction default. Context builders independently enforce their
 budget after JSON escaping, mark locally shortened block output as truncated,
 and escape any raw closing-tag prefix inside an untrusted value so it cannot
 terminate the surrounding prompt envelope.
+Prompt composition reserves space for the complete framed JSON sections in the
+encoded user turn. It shortens instructions to fit the remaining budget and
+marks the omitted text in the composed prompt.
 
 Preparation passes its retained history to the provider builder by reference.
+Credential requirements and system prompt length are checked before history
+redaction and bounding. Request serialization borrows the prepared text and
+the provider extension values.
 The builder independently revalidates the canonical turn count, leading-role,
 per-turn, and encoded-history bounds without cloning or bounding the turns a
 second time. Invalid prepared history fails in release builds, and an
 additional-omission guard remains in place. A successful request therefore
 has one truthful history-loss report; the optimization does not trust a
 caller-supplied report or relax the final request-envelope validation.
+When the remaining history budget cannot fit even an empty older turn, the
+high-level preparation path stops before redacting that turn.
 
 ## Perform the HTTP request
 
@@ -196,18 +223,18 @@ unknown completion states before action parsing. The byte-oriented decoder
 also rejects duplicate JSON object members at every depth. This prevents the
 same provider bytes from selecting different completion states, tool calls, or
 commands under first-value-wins and last-value-wins JSON implementations. The
-same preflight rejects serde_json's private RawValue sentinel before a
-feature-unified `Value` decoder can reinterpret its string as unchecked JSON.
+same preflight rejects literal serde_json RawValue and Number sentinel fields
+before a feature-unified `Value` decoder can reinterpret the enclosing object.
 `AgentResponse::protocol` exposes the retained wire protocol for diagnostics.
 
-The lower-level chat and native-tool parsers retain compatibility with sparse
-fixtures used by existing integrations. The native-tool parser still accepts
-missing completion metadata and harmless sparse shapes that resolve to
-`NoToolCall`, but rejects explicit failure states, ambiguous choices, and
-completion metadata inconsistent with a present call. The legacy low-level
-chat parser remains fully tolerant and only extracts text/metadata;
-network-facing agent loops should use the prepared high-level path unless they
-deliberately own those validation distinctions.
+The ordinary chat parser accepts sparse response metadata and validates explicit
+provider errors, refusals, filtering, pauses, and incomplete Ollama replies
+before returning text. Complete OpenAI-compatible parsers reject streaming
+chunks and responses carrying a non-null `delta`. They report Mistral's
+`error` completion as a provider failure and `model_length` as truncation.
+The native-tool parser accepts sparse completion metadata and validates a call
+against the reported completion state. Agent loops use the prepared high-level
+path for protocol and delivery checks.
 
 For a streaming request:
 
@@ -216,18 +243,55 @@ For a streaming request:
    events as desired.
 3. At transport EOF, call `finish` and handle its returned events too.
 4. Continue only after a `StreamEvent::Done` and no `StreamEvent::Protocol`;
-   `is_complete` exposes whether that low-level `Done` marker was observed.
+   `is_complete` reports whether the Agent stream emitted `Done`.
 5. Consume the accumulator with `into_response`.
 
 Chunk boundaries need not align with UTF-8 characters, SSE frames, or NDJSON
 lines. `AgentStream` reassembles them under byte and frame limits and applies
-the same duplicate-member rejection to every decoded frame. A returned
-`StreamEvent::ToolCall` is not execution permission: streamed calls remain
-non-actionable until the enclosing response completes, is converted into an
-`AgentResponse`, and is accepted by the session. `AgentStream::protocol`
-reports the selected wire protocol. A generation-bound event—including an
-Anthropic context-window limit—marks the response incomplete and prevents its
-partial contents from becoming an action.
+the same duplicate-member rejection to every decoded frame. The Agent stream
+checks provider completion metadata and the selected protocol before emitting
+tool calls or `Done`. `AgentStream::protocol` reports the selected wire protocol.
+A completed envelope that reports a generation limit, including an Anthropic
+context-window limit, retains the limit and any reported usage. Both Agent
+delivery modes discard its tool calls, and session ingestion returns
+`TruncatedResponse`.
+A normally completed blank text response returns `ProviderError::EmptyResponse`.
+The structured complete parser preserves the limit and usage when generation
+ends at its limit with blank text. Text-only parsers require visible text.
+
+For Ollama `/api/chat`, complete agent responses and stream frames require
+tool calls to be inside `message.tool_calls`. A nonempty or malformed top-level
+`tool_calls` field causes a protocol error. Stream frames use an object for
+`message` and a boolean for `done` when those fields appear. For example, a
+terminal frame carrying only completion and usage metadata can omit `message`.
+Reserve a non-null `done_reason` for a terminal frame. The parser validates it
+before releasing text or tool data from that frame.
+Ollama agent decoders read text from `message.content`, which may be a string,
+null, or absent. Completed responses accept a null or absent `done_reason`.
+In ordinary complete Ollama decoding, an explicit non-null `done` must be a
+boolean before text is returned.
+OpenAI-compatible agent responses use `tool_calls` for native calls. A non-null
+legacy `function_call` is a protocol error. Each streamed tool-call index
+accepts string fragments or one complete argument object. The same argument
+byte limits apply to both formats. Complete responses accept string,
+multipart array, null, or absent `message.content`. Anthropic streaming treats a
+non-null top-level `error` on a data frame as a failed response. Anthropic
+and OpenAI-compatible SSE streams also fail a data frame named `event: error`
+before emitting any of its contents as a response.
+High-level Agent streams report provider errors and unsupported completion
+metadata with content-free diagnostics.
+Agent decoders also require `assistant` for any non-null role supplied in a
+complete response or stream frame. Sparse responses may omit the role.
+OpenAI-compatible responses can include an ID. A non-null ID must be nonblank,
+free of control characters, and at most 256 bytes. Non-null IDs supplied by
+stream frames must agree, including usage-only frames. OpenAI-compatible
+streams accept one non-null finish reason and require distinct tool-call
+indexes within each frame. Anthropic streams accept an optional `message_start`
+before content or message updates. Its non-null `message` must be an object,
+and a non-null stop reason must be a string.
+Anthropic `server_tool_use` blocks can stream JSON argument fragments. The
+decoder validates their event sequence and skips their payloads. Only client
+`tool_use` blocks can produce Anthropic calls for local execution.
 
 For UI and telemetry, `StreamParser::progress()` and `AgentStream::progress()`
 return content-free `StreamProgress` counters: inspected body bytes, inspected
@@ -238,11 +302,9 @@ Input after termination is ignored. Call and argument counts remain available
 after completion even though the parser has released its private call storage.
 These counters support activity displays without copying response content.
 
-`is_complete` reflects the low-level `Done` marker. `AgentStream` also records
-high-level protocol failure, so `is_complete` and `is_failed` may both be true.
-Neither counters nor a completion flag authorize an action; successful
-`into_response`, request-bound ingestion, and explicit proposal approval are
-still required.
+`is_complete` reflects `Done`, and `is_failed` records a parsing or protocol
+failure before completion. Commands require successful `into_response`,
+request-bound ingestion, and explicit proposal approval.
 
 ## Review and execution
 
@@ -280,12 +342,26 @@ neither controls nor whitespace and nothing else in the pipeline rejects them.
 ## Persistence and shutdown
 
 When `session.snapshot()` returns a value, serialize it with `to_json` and
-store it with integration-owned permissions and atomic replacement. Restore
+store it with integration-owned permissions and atomic replacement. If JSON
+escaping would take the snapshot over 256 KiB, capture keeps the most recent
+restorable portion of the transcript and sets `transcript_truncated`. Live
+history and snapshot compaction keep rejection feedback paired with its
+proposal. Snapshot capture preserves the live history and state. Restore
 untrusted bytes only through `AgentSessionSnapshot::from_json`, followed by
 `AgentSession::restore`; both encoded and semantic bounds are checked.
 Semantic restoration also binds resumable states to the final retained turn,
 checks model-turn accounting, and requires every approved proposal to retain
 an adjacent observation or the exact proposal-bound execution-failure note.
+An execution failure that still has model turns available restores with a
+pending model attempt. A later model failure can leave the session ready for retry.
+Once retained actions prove the turn budget is exhausted, restore accepts
+final-turn rejection feedback and command outcomes while rejecting new user
+submissions and model attempts.
+For older compacted snapshots, restore can discard a leading observation
+whose proposal was removed by the earlier writer. It still checks the
+remaining transcript and its approval bindings.
+If a model retry fails after restoration, its diagnostic is recorded separately
+from the command outcome, including the unknown-result note in older snapshots.
 Do not treat `AgentState`, `ProposalStatus`, or a decoded transcript turn as a
 validated session on its own.
 

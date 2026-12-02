@@ -88,10 +88,11 @@ jobs:
           toolchain: 1.86.0
       # Swatinem/rust-cache v2.9.2
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      # rust-toolchain.toml selects stable unless these commands override it.
       - name: Check
-        run: cargo check --locked --all-targets --all-features
+        run: cargo +1.86.0 check --locked --all-targets --all-features
       - name: Test
-        run: cargo test --locked --all-targets --all-features --no-fail-fast
+        run: cargo +1.86.0 test --locked --all-targets --all-features --no-fail-fast
 
   dependency-review:
     name: Dependency review

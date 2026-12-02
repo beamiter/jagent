@@ -12,12 +12,15 @@ use crate::capabilities::{
     agent_capabilities, agent_capabilities_for_peer, agent_capabilities_v2, AgentCapabilities,
     AgentDelivery,
 };
-use crate::prompt::{build_agent_system_prompt, build_agent_tool_system_prompt};
-use crate::provider::{
-    bound_history_cow_with_report, bound_history_with_report, build_prepared_agent_request,
-    BuiltRequest, ChatConfig, HistoryReport, HttpRequest, Message, Provider, ProviderError,
+use crate::prompt::{
+    build_agent_system_prompt, build_agent_tool_system_prompt, redact_user_prompt,
 };
-use crate::redact::redact_secrets_cow;
+use crate::provider::{
+    bound_history_turns_with_report, bound_history_with_report, build_prepared_agent_request,
+    validate_request_inputs, BuiltRequest, ChatConfig, HistoryReport, HttpRequest, Message,
+    Provider, ProviderError, Role,
+};
+use crate::redact::redact_plain_secrets_cow;
 use crate::response::{AgentResponse, AgentStream};
 use crate::tools::AgentProtocol;
 
@@ -214,12 +217,6 @@ pub fn prepare_agent_request(
         )));
     }
 
-    let prepared_history = if spec.redact_secrets {
-        bound_history_cow_with_report(spec.history, redact_secrets_cow)
-    } else {
-        bound_history_with_report(spec.history)
-    };
-
     let built_in_system = if spec.system_prompt == SystemPrompt::BuiltIn {
         Some(match spec.protocol {
             AgentProtocol::Text => build_agent_system_prompt(),
@@ -231,6 +228,21 @@ pub fn prepare_agent_request(
     let system = match spec.system_prompt {
         SystemPrompt::BuiltIn => built_in_system.as_deref(),
         SystemPrompt::Custom(system) => system,
+    };
+    validate_request_inputs(config, system)?;
+
+    let prepared_history = if spec.redact_secrets {
+        bound_history_turns_with_report(spec.history, |message| {
+            if message.role == Role::User {
+                redact_user_prompt(&message.text)
+            } else {
+                let text = redact_plain_secrets_cow(&message.text);
+                let changed = text.as_ref() != message.text;
+                (text, changed, false)
+            }
+        })
+    } else {
+        bound_history_with_report(spec.history)
     };
 
     let built = build_prepared_agent_request(
@@ -274,7 +286,10 @@ fn require_idempotent_history(built: BuiltRequest) -> Result<BuiltRequest, Provi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::{Provider, Role, MAX_REQUEST_HISTORY_TURNS, MAX_REQUEST_TURN_BYTES};
+    use crate::provider::{
+        build_agent_chat_request, build_agent_chat_request_streaming, Provider, Role,
+        MAX_REQUEST_HISTORY_TURNS, MAX_REQUEST_SYSTEM_BYTES, MAX_REQUEST_TURN_BYTES,
+    };
     use serde_json::Value;
 
     fn config(provider: Provider) -> ChatConfig {
@@ -428,6 +443,59 @@ mod tests {
         .unwrap();
         let body: Value = serde_json::from_str(&absent.request.body).unwrap();
         assert!(body.get("system").is_none());
+    }
+
+    #[test]
+    fn request_requirements_keep_config_system_and_credential_error_order() {
+        let mut config = ChatConfig::new(Provider::Anthropic);
+        assert!(config.validate().is_ok());
+        assert!(config.endpoint().is_ok());
+
+        let prompt = "s".repeat(MAX_REQUEST_SYSTEM_BYTES + 1);
+        let history = [user("ordinary history")];
+        let missing_key = ProviderError::MissingApiKey(Provider::Anthropic);
+        let oversized_prompt = ProviderError::InvalidConfiguration(format!(
+            "system prompt exceeds the {MAX_REQUEST_SYSTEM_BYTES}-byte request limit"
+        ));
+        for protocol in [AgentProtocol::Text, AgentProtocol::NativeTools] {
+            for streaming in [false, true] {
+                let spec = AgentRequestSpec::new(&history, protocol).streaming(streaming);
+                assert_eq!(
+                    prepare_agent_request(&config, spec).unwrap_err(),
+                    missing_key
+                );
+                let spec = spec.system_prompt(Some(&prompt));
+                assert_eq!(
+                    prepare_agent_request(&config, spec).unwrap_err(),
+                    oversized_prompt
+                );
+
+                let build = if streaming {
+                    build_agent_chat_request_streaming
+                } else {
+                    build_agent_chat_request
+                };
+                assert_eq!(
+                    build(&config, None, &history, protocol).unwrap_err(),
+                    missing_key
+                );
+                assert_eq!(
+                    build(&config, Some(&prompt), &history, protocol).unwrap_err(),
+                    oversized_prompt
+                );
+            }
+        }
+
+        config.max_tokens = 0;
+        let config_error = config.validate().unwrap_err();
+        assert_eq!(
+            prepare_agent_request(
+                &config,
+                AgentRequestSpec::new(&history, AgentProtocol::Text).system_prompt(Some(&prompt)),
+            )
+            .unwrap_err(),
+            config_error
+        );
     }
 
     #[test]
