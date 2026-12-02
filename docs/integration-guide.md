@@ -193,8 +193,9 @@ Both verify identity before changing the live session. They return
 `ModelRequestError::StaleRequest` for an obsolete or foreign callback; discard
 that result without retrying or failing the current request.
 
-Each retry, next model turn, and restored `AwaitingModel` session creates a
-fresh identity. A callback from a timed-out request therefore cannot consume
+Each explicit retry and next live model turn creates a fresh identity.
+Restoring `AwaitingModel` suspends the ambiguous request as a ready diagnostic
+without an active token. A callback from a timed-out request cannot consume
 the retry's turn, show an obsolete approval card, or replace its error context.
 Responses and failures retire the token even when accepted through a legacy
 method. Cancellation and dropping the session retire it as well. Transport
@@ -203,7 +204,11 @@ the authoritative synchronization boundary.
 
 Tokens are process-local and intentionally not serializable. A restored
 instance rejects the original instance's token even while both instances
-remain live; restoration does not cancel the separate original instance.
+remain live. The original owner's token remains active. The runtime owner can
+read or attach its existing request, then explicitly call `retry_model` to
+rearm local ingestion and deliver that owner-bound result. Rearming performs
+no transport dispatch. A new Provider attempt requires the runtime's separate
+dispatch decision and budget accounting.
 The existing unguarded ingestion methods remain suitable for synchronous
 callers that guarantee callback ordering. Mixing guarded and unguarded
 callbacks in an asynchronous integration defeats the identity guarantee.
@@ -352,8 +357,12 @@ untrusted bytes only through `AgentSessionSnapshot::from_json`, followed by
 Semantic restoration also binds resumable states to the final retained turn,
 checks model-turn accounting, and requires every approved proposal to retain
 an adjacent observation or the exact proposal-bound execution-failure note.
-An execution failure that still has model turns available restores with a
-pending model attempt. A later model failure can leave the session ready for retry.
+A pending model request restores as a ready unknown-result diagnostic.
+The snapshot contains no dispatch receipt or durable Provider request identity,
+so restoration cannot prove that the old request was never sent. Reconcile
+that request with its runtime owner before explicitly rearming with
+`retry_model`. Command observations and execution-failure evidence remain in
+the transcript through that suspension.
 Once retained actions prove the turn budget is exhausted, restore accepts
 final-turn rejection feedback and command outcomes while rejecting new user
 submissions and model attempts.

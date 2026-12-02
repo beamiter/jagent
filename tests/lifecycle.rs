@@ -710,13 +710,16 @@ fn escape_heavy_snapshots_preserve_review_execution_and_observation() {
 
     live.observe(id, 0, "/current/workspace").unwrap();
     let restored = roundtrip_escape_heavy_snapshot(&live, 3);
-    assert_eq!(restored.state(), AgentState::AwaitingModel);
-    assert!(restored.model_request_token().unwrap().is_active());
+    assert_eq!(restored.state(), AgentState::Ready);
+    assert!(restored.model_request_token().is_none());
+    assert!(restored.can_retry_model());
     assert!(matches!(
         restored.transcript(),
         [.., Turn::AssistantProposed { id: proposal, status: ProposalStatus::Approved, .. },
-            Turn::Observation { proposal_id, exit_code: 0, output_sample }]
+            Turn::Observation { proposal_id, exit_code: 0, output_sample },
+            Turn::ProtocolError(note)]
             if *proposal == id && *proposal_id == id && output_sample == "/current/workspace"
+                && note.contains("model request has an unknown result")
     ));
 }
 
@@ -749,6 +752,9 @@ fn proposal_identifier_exhaustion_keeps_live_snapshots_restorable() {
         .to_string();
         let mut session =
             AgentSession::restore(AgentSessionSnapshot::from_json(&wire).unwrap()).unwrap();
+        assert_eq!(session.state(), AgentState::Ready);
+        assert!(session.model_request_token().is_none());
+        session.retry_model().unwrap();
         let id = accept_snapshot_fixture_proposal(&mut session);
         assert_eq!(id.get(), LAST_ID);
 
@@ -879,4 +885,60 @@ fn review_edits_check_session_and_proposal_before_validating_input() {
     assert_eq!(session.turns_used(), turns_used);
     assert!(session.model_request_token().is_none());
     assert!(session.pending_proposal().is_none());
+}
+
+#[test]
+fn pending_model_restore_requires_explicit_resume_and_preserves_owner_readback() {
+    let mut owner = AgentSession::new(2);
+    owner.submit_user("inspect first").unwrap();
+    owner
+        .accept_model_reply(r#"{"action":"say","message":"Context retained."}"#)
+        .unwrap();
+    owner.submit_user("inspect the final result").unwrap();
+    let owner_attempt = owner.model_request_token().unwrap();
+    let before = owner.snapshot().unwrap().to_json().unwrap();
+    let mut resumed =
+        AgentSession::restore(AgentSessionSnapshot::from_json(&before).unwrap()).unwrap();
+    assert_eq!(resumed.state(), AgentState::Ready);
+    assert_eq!(resumed.turns_used(), 1);
+    assert_eq!(resumed.max_turns(), 2);
+    assert!(resumed.model_request_token().is_none());
+    assert!(owner_attempt.is_active());
+    assert!(resumed.can_retry_model());
+    let suspended = resumed.snapshot().unwrap().to_json().unwrap();
+    let again =
+        AgentSession::restore(AgentSessionSnapshot::from_json(&suspended).unwrap()).unwrap();
+    assert_eq!(again.snapshot().unwrap().to_json().unwrap(), suspended);
+    assert!(again.model_request_token().is_none());
+
+    let existing_owner_response = r#"{"action":"done","message":"Owner result read back."}"#;
+    assert_eq!(
+        resumed.accept_model_reply_for(&owner_attempt, existing_owner_response),
+        Err(ModelRequestError::StaleRequest)
+    );
+    assert!(matches!(
+        resumed.accept_model_reply(existing_owner_response),
+        Err(SessionError::InvalidTransition {
+            state: AgentState::Ready,
+            ..
+        })
+    ));
+    assert_eq!(resumed.snapshot().unwrap().to_json().unwrap(), suspended);
+    // The existing owner can finish its original request. Reading that same
+    // response into an explicitly rearmed session needs no transport dispatch.
+    owner
+        .accept_model_reply_for(&owner_attempt, existing_owner_response)
+        .unwrap();
+    assert!(!owner_attempt.is_active());
+    resumed.retry_model().unwrap();
+    let readback_attempt = resumed.model_request_token().unwrap();
+    assert!(matches!(
+        resumed.accept_model_reply_for(&readback_attempt, existing_owner_response),
+        Ok(ModelOutcome::Completed(_))
+    ));
+    assert_eq!(resumed.turns_used(), 2);
+    assert!(!readback_attempt.is_active());
+    assert!(!resumed.can_retry_model());
+    assert!(resumed.retry_model().is_err());
+    assert!(!resumed.can_continue_after_completion());
 }

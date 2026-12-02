@@ -232,8 +232,9 @@ Tokens distinguish attempts even when the session returns to `AwaitingModel`:
 - A retry or subsequent model turn creates a new identity. A late callback
   returns `ModelRequestError::StaleRequest` without changing the transcript,
   turn budget, or pending proposal.
-- Restored sessions have independent identities. Persist snapshots, not
-  request tokens; a restored approval card still requires explicit review.
+- Restoring a pending model call records its unknown result and leaves no
+  active request token. Reconcile its existing owner before explicitly calling
+  `retry_model` to rearm ingestion. A restored approval card requires review.
 
 The existing unguarded ingestion methods remain available for synchronous
 integrations that guarantee callback ordering. This upgrade does not change

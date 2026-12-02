@@ -830,7 +830,8 @@ impl CancellationToken {
 /// snapshot merely because that session is also awaiting model output.
 ///
 /// Handles contain no prompt or provider data and are deliberately not
-/// serializable. Restoring a snapshot creates a fresh request identity.
+/// serializable. Restoring a pending model request suspends it until the
+/// caller explicitly rearms the session with [`AgentSession::retry_model`].
 #[derive(Clone, Debug)]
 pub struct ModelRequestToken(Arc<AtomicBool>);
 
@@ -1220,9 +1221,10 @@ impl AgentSession {
         Ok(())
     }
 
-    /// Re-run the most recent failed model turn without appending a duplicate
-    /// user instruction. The recorded protocol/transport error remains in the
-    /// prompt so the provider can correct its next reply.
+    /// Rearm ingestion for the most recent failed or interrupted model turn.
+    /// The original instruction and diagnostic remain in the prompt. The
+    /// caller owns transport and can deliver a result reconciled with the
+    /// original request owner or separately authorize a new dispatch.
     pub fn retry_model(&mut self) -> Result<(), SessionError> {
         self.check_not_cancelled()?;
         if !self.can_retry_model() {
@@ -1714,11 +1716,13 @@ impl AgentSession {
 
     /// Rebuild a session from a snapshot taken by [`Self::snapshot`].
     ///
-    /// In-flight states are normalized for a world where the process died:
-    /// `AwaitingModel` and `AwaitingApproval` survive as-is (the caller can
-    /// re-request the model / re-render the approval card), while
-    /// `AwaitingObservation` becomes a `ProtocolError` note plus
-    /// Ready/TurnLimitReached — the approved command's output is gone.
+    /// In-flight model and command outcomes remain unknown after restoration.
+    /// `AwaitingModel` becomes a bounded `ProtocolError` plus Ready without an
+    /// active request token. The caller can reconcile an existing request with
+    /// its owner, then explicitly rearm ingestion with [`Self::retry_model`].
+    /// That transition performs no Provider I/O. `AwaitingApproval` retains its
+    /// review card, while `AwaitingObservation` becomes an unknown-result note
+    /// plus Ready/TurnLimitReached.
     /// Older compacted snapshots can start with an observation whose approval
     /// was trimmed. Restore can discard that unbound output and validate the
     /// remaining history.
@@ -1786,7 +1790,12 @@ impl AgentSession {
             model_request: None,
         };
         if session.state == AgentState::AwaitingModel {
-            session.begin_model_request();
+            session
+                .model_failed(
+                    "model request has an unknown result: the application exited before a response \
+                     was observed; reconcile the existing request with its owner before resuming",
+                )
+                .map_err(|_| AgentSnapshotError::Invalid("could not suspend restored model request"))?;
         }
         session.compact_transcript();
         if let AgentState::AwaitingObservation { proposal_id } = session.state {
@@ -4244,7 +4253,9 @@ mod tests {
         let padding = MAX_AGENT_SNAPSHOT_JSON_BYTES - orphan.to_json().unwrap().len() + 1;
         // Older version-1 snapshots could still begin with this feedback.
         let legacy = AgentSession::restore(orphan).unwrap();
-        assert_eq!(legacy.state(), AgentState::AwaitingModel);
+        assert_eq!(legacy.state(), AgentState::Ready);
+        assert!(legacy.can_retry_model());
+        assert!(legacy.model_request_token().is_none());
         let live = history_with_rejection(padding);
         let snapshot = live.snapshot().unwrap();
         assert!(!live.transcript_truncated());
@@ -5487,20 +5498,41 @@ mod tests {
     }
 
     #[test]
-    fn model_request_restore_has_a_fresh_unpersisted_identity() {
+    fn model_request_restore_suspends_until_explicit_rearm() {
         let mut original = AgentSession::new(4);
         original.submit_user("inspect").unwrap();
         let original_request = original.model_request_token().unwrap();
         let encoded = original.snapshot().unwrap().to_json().unwrap();
         let mut restored =
             AgentSession::restore(AgentSessionSnapshot::from_json(&encoded).unwrap()).unwrap();
-        let restored_request = restored.model_request_token().unwrap();
-        // The v1 persistence schema stores no ephemeral request identity.
-        assert_eq!(restored.snapshot().unwrap().to_json().unwrap(), encoded);
+        assert_eq!(restored.state(), AgentState::Ready);
+        assert!(restored.model_request_token().is_none());
+        assert!(restored.can_retry_model());
+        assert!(
+            matches!(restored.transcript().last(), Some(Turn::ProtocolError(note))
+            if note.contains("model request has an unknown result"))
+        );
+        let suspended = restored.snapshot().unwrap().to_json().unwrap();
+        let repeated =
+            AgentSession::restore(AgentSessionSnapshot::from_json(&suspended).unwrap()).unwrap();
+        assert_eq!(repeated.snapshot().unwrap().to_json().unwrap(), suspended);
+        assert_eq!(restored.turns_used(), original.turns_used());
         assert_eq!(
             restored.accept_model_reply_for(&original_request, &run_reply("pwd")),
             Err(ModelRequestError::StaleRequest)
         );
+        assert!(matches!(
+            restored.accept_model_reply(&run_reply("pwd")),
+            Err(SessionError::InvalidTransition {
+                state: AgentState::Ready,
+                ..
+            })
+        ));
+        assert_eq!(restored.snapshot().unwrap().to_json().unwrap(), suspended);
+        assert!(original_request.is_active());
+
+        restored.retry_model().unwrap();
+        let restored_request = restored.model_request_token().unwrap();
         assert_eq!(
             original.model_failed_for(&restored_request, "another instance failed"),
             Err(ModelRequestError::StaleRequest)

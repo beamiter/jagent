@@ -101,16 +101,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let followup = restored
         .model_request_token()
         .expect("observation starts a turn");
-    let completed = restored.accept_model_reply_for(
-        &followup,
-        r#"{"action":"done","message":"The directory was reported."}"#,
-    )?;
+    let checkpoint = restored.snapshot().unwrap().to_json()?;
+    let mut resumed = AgentSession::restore(AgentSessionSnapshot::from_json(&checkpoint)?)?;
+    assert_eq!(resumed.state(), AgentState::Ready);
+    assert!(resumed.model_request_token().is_none());
+    let existing_result = r#"{"action":"done","message":"The directory was reported."}"#;
+    assert_eq!(
+        resumed.accept_model_reply_for(&followup, existing_result),
+        Err(ModelRequestError::StaleRequest),
+    );
+
+    // The owner reads back the existing result before rearming local ingestion.
+    restored.accept_model_reply_for(&followup, existing_result)?;
+    resumed.retry_model()?;
+    let resumed_request = resumed.model_request_token().unwrap();
+    let completed = resumed.accept_model_reply_for(&resumed_request, existing_result)?;
     assert!(matches!(completed, ModelOutcome::Completed(_)));
-    assert_eq!(restored.state(), AgentState::Completed);
+    assert_eq!(resumed.state(), AgentState::Completed);
     assert!(!followup.is_active());
+    assert!(!resumed_request.is_active());
 
     println!(
-        "Recovery fixture passed: stale callbacks rejected; {} bytes streamed; review restored; task completed.",
+        "Recovery fixture passed: stale callbacks rejected, {} bytes streamed, review restored, existing result read back.",
         progress.raw_response_bytes,
     );
     Ok(())

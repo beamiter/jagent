@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A snapshot with a pending model turn restores to a retryable unknown-result
+  diagnostic. Resolve the outstanding request with its owner before rearming
+  local reply ingestion. The snapshot retains its original wire version.
+
 ### Added
 
 - Typed research feedback checks visible context trial statuses and exact
