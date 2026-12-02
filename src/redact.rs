@@ -210,15 +210,16 @@ fn patterns() -> &'static SecretPatterns {
             ),
             // Explicit well-known secret settings catch new provider token
             // formats without treating every long opaque string as a secret.
-            // Canonicalizing the assignment also avoids retaining unmatched
-            // quote characters from JSON, YAML, or shell syntax.
+            // A leading quote can enclose the entire shell argument rather
+            // than the setting name. Preserve it so a later pass cannot treat
+            // the closing quote and a following command as a compound value.
             (
-                "${name}=[REDACTED:credential]",
-                r#"(?i)["']?(?P<name>\b(?:AWS_SESSION_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|SLACK_TOKEN|NPM_TOKEN|HF_TOKEN|HUGGING_FACE_HUB_TOKEN|GOOGLE_API_KEY|STRIPE_SECRET_KEY|AZURE_CLIENT_SECRET|CLOUDFLARE_API_TOKEN)\b)["']?[ \t]*[=:][ \t]*(?:\\[^\r\n]|[^\s"'\\,;|&<>(){}\[\]]){16,}"#,
+                "${open}${name}${close}=[REDACTED:credential]",
+                r#"(?i)(?P<open>["']?)(?P<name>\b(?:AWS_SESSION_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|SLACK_TOKEN|NPM_TOKEN|HF_TOKEN|HUGGING_FACE_HUB_TOKEN|GOOGLE_API_KEY|STRIPE_SECRET_KEY|AZURE_CLIENT_SECRET|CLOUDFLARE_API_TOKEN)\b)(?P<close>["']?)[ \t]*[=:][ \t]*(?:\\[^\r\n]|[^\s"'\\,;|&<>(){}\[\]]){16,}"#,
             ),
             (
-                "${name}=[REDACTED:credential]",
-                r#"(?i)["']?(?P<name>\b(?:(?:[A-Z][A-Z0-9_]*_)?(?:PASSWORD|PASSWD|CLIENT_SECRET|SECRET_KEY|API_KEY|ACCESS_TOKEN|REFRESH_TOKEN|PRIVATE_TOKEN)|[A-Z][A-Z0-9_]*_(?:SECRET|TOKEN))\b)["']?[ \t]*[=:][ \t]*(?:\\[^\r\n]|[^\s"'\\,;|&<>(){}\[\]]){8,}"#,
+                "${open}${name}${close}=[REDACTED:credential]",
+                r#"(?i)(?P<open>["']?)(?P<name>\b(?:(?:[A-Z][A-Z0-9_]*_)?(?:PASSWORD|PASSWD|CLIENT_SECRET|SECRET_KEY|API_KEY|ACCESS_TOKEN|REFRESH_TOKEN|PRIVATE_TOKEN)|[A-Z][A-Z0-9_]*_(?:SECRET|TOKEN))\b)(?P<close>["']?)[ \t]*[=:][ \t]*(?:\\[^\r\n]|[^\s"'\\,;|&<>(){}\[\]]){8,}"#,
             ),
             // A password embedded in URI userinfo. Preserve the scheme and
             // username as useful context, but remove everything between the
@@ -848,6 +849,37 @@ mod tests {
             .body
             .contains("DB_PASSWORD=[REDACTED:credential]"));
         assert!(!prepared.request.body.contains("private-suffix"));
+    }
+
+    #[test]
+    fn quoted_assignment_argument_preserves_context_across_redaction_passes() {
+        for name in ["API_TOKEN", "OPENAI_API_KEY"] {
+            for quote in ["'", "\""] {
+                let suffix = "; printf 'run\\n' >> /tmp/fixture/validation-count";
+                let input = format!(
+                    "printf {quote}{name}=synthetic-validation-policy-secret-123456{quote}{suffix}"
+                );
+                let expected = format!("printf {quote}{name}=[REDACTED:credential]{quote}{suffix}");
+                let once = redact_secrets(&input);
+                assert_eq!(once, expected);
+                assert_eq!(redact_secrets(&once), expected);
+                assert!(matches!(redact_secrets_cow(&once), Cow::Borrowed(_)));
+            }
+        }
+    }
+
+    #[test]
+    fn bare_credential_values_preserve_paired_name_quotes() {
+        for name in ["API_TOKEN", "OPENAI_API_KEY"] {
+            for quote in ["'", "\""] {
+                let input = format!("{quote}{name}{quote}: synthetic-bare-credential-value");
+                let expected = format!("{quote}{name}{quote}=[REDACTED:credential]");
+                let once = redact_secrets(&input);
+                assert_eq!(once, expected);
+                assert_eq!(redact_secrets(&once), expected);
+                assert!(matches!(redact_secrets_cow(&once), Cow::Borrowed(_)));
+            }
+        }
     }
 
     #[test]

@@ -64,6 +64,7 @@
 pub mod agent;
 pub mod capabilities;
 mod json;
+pub mod planning;
 pub mod prompt;
 pub mod provider;
 pub mod redact;
