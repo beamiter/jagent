@@ -68,6 +68,10 @@ jobs:
         run: cargo run --locked --example streaming
       - name: Recovery example
         run: cargo run --locked --example recovery
+      - name: Long task example
+        run: cargo run --locked --example long_task
+      - name: Offline evaluation adapter (standard library only)
+        run: python3 -B -m unittest discover -s examples/evaluation
       - name: Test
         run: cargo test --locked --all-targets --all-features --no-fail-fast
       - name: Compile-fail API doc tests

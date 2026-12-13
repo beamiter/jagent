@@ -17,9 +17,9 @@ prompt tags or extraction state.
 | Concern | Owner | Integration notes |
 |---|---|---|
 | Protocol/delivery capability discovery | `jagent::capabilities` | Exchange the bounded versioned token across a terminal/shell boundary, negotiate exact v2 mode pairs (with strict v1 compatibility), and let request preparation re-check provider support. |
-| Protocol-matched request preparation and response decoding | `jagent::agent`, `jagent::response` | `prepare_agent_request` binds prompt, schema, history policy, delivery mode, and decoder to one `AgentProtocol`. This is the recommended 0.7 path. |
+| Protocol-matched request preparation and response decoding | `jagent::session`, `jagent::agent`, `jagent::response` | Use `prepare_turn` for live sessions and `prepare_agent_request` for caller-managed history. |
 | Agent state, proposal review, snapshots, and text-protocol parsing | `jagent::session` | Approval produces an `ApprovedCommand`; execution remains a caller action and returns a typed `CommandExecutionOutcome`. |
-| Async request identity and stale callbacks | `jagent::session` | Capture `model_request_token()` before transport; return it through checked success/failure methods. Retry and restore create new identities. |
+| Async request identity and stale callbacks | `jagent::session` | Return the captured attempt through checked success and failure methods. Explicit retry creates a new identity. Restored in-flight work waits for reconciliation. |
 | Native tool schemas and response parsing | `jagent::tools` | Text and native-tool protocols converge on the same `ParsedAction` values. |
 | Low-level provider encoding and stream events | `jagent::provider`, `jagent::stream` | Compatibility surface for integrations that deliberately coordinate prompt, protocol, delivery, and parsing themselves. |
 | Content-free streaming diagnostics | `StreamParser::progress`, `AgentStream::progress` | Display bounded byte/frame/call counters; `into_response` remains authoritative for successful completion. |
@@ -28,7 +28,39 @@ prompt tags or extraction state.
 | Dangerous-command warnings | `jagent::safety` | `is_auto_approvable` is retained for compatibility but always returns `false`. |
 | HTTP/process/PTY execution, configuration, UI, and durable storage | Consumer or `jterm_core` | `jagent` exposes plain request and validated snapshot values but performs no IO. |
 
-## Recommended 0.7 migration
+## Upgrading an existing session
+
+The unreleased checkout keeps the 0.7 request and ingestion APIs. Existing
+callers using `AgentSession` get the following changes on upgrade.
+
+- Compaction favors current instructions, corrections and evidence at the
+  existing byte and entry limits. A truncated transcript may contain gaps.
+  Bind UI cards by proposal ID and read `pending_proposal()` to redraw them.
+- Session prompts can mask older verbose output under pressure and add a
+  reminder for repeated steps. An unsuccessful exit or an execution failure
+  can retain a short interior diagnostic. The version-1 snapshot schema,
+  low-level provider encoders and caller-managed system prompts are unchanged.
+- For a UI showing context loss, switch from `build_user_prompt_with` to
+  `build_user_prompt_with_report`. Keep the report separately from any
+  request-level redaction and history counts.
+
+To adopt the new live-session path, replace manual token capture, transcript
+rendering and provider preparation with `session.prepare_turn(&config, spec)`.
+Build `spec` with `SessionTurnSpec::new(protocol, delivery)` and attach the
+same optional environment and block. This path uses session-specific action
+instructions and renders native-tool history with labeled, quoted values.
+Use `spec.legacy_prompt()` to migrate the attempt and transport code while
+retaining the original instructions and canonical JSON replay. Pass
+`turn.prepared.request` to the transport and keep `turn.attempt` for
+callbacks. Preparation never starts a new attempt.
+
+Hosts that already buffer bounded command results can keep
+`observe_execution`. For large logs use `observation_stream` after approval.
+The [long task example](../examples/long_task.rs) covers both session
+preparation and incremental ingestion. Never transfer an unfinished
+collector to a restored session.
+
+## Migrating caller-managed history on 0.7
 
 Move one complete request/response path at a time so protocol choices cannot
 drift between layers:
@@ -65,7 +97,7 @@ See the generic [integration guide](integration-guide.md) for transport,
 failure, persistence, and production guidance.
 
 The request-token and stream-progress APIs are additive. Existing
-`SessionError` variants, snapshot encoding, request bytes, and unguarded
+`SessionError` variants, snapshot encoding, provider builders, and unguarded
 ingestion methods remain available. Async consumers must migrate both success
 and failure callbacks to enforce request identity; upgrading the dependency
 alone does not fix a consumer that continues to use unguarded callbacks.
@@ -117,9 +149,8 @@ entry points.
 
 ## Integration checklist
 
-1. Prefer `prepare_agent_request` and `accept_agent_response_for` for new or
-   migrated agent loops; import low-level modules only where the consumer needs
-   their additional control.
+1. Pair `prepare_turn` or `prepare_agent_request` with
+   `accept_agent_response_for` for new or migrated agent loops.
 2. Treat the high-level preparation report as part of the UI contract and
    surface changed, elided, or omitted context without logging its contents.
 3. For a deliberately low-level path, prepare AI-bound history with

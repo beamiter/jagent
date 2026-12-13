@@ -1,15 +1,16 @@
 # Integration guide
 
-This guide describes the recommended `jagent` 0.7 integration path. The crate
-is intentionally sans-IO: it prepares bounded HTTP requests and validates
+This guide covers the current checkout, including the unreleased live-session
+API. The sans-IO crate prepares bounded HTTP requests and validates
 model responses, while the embedding application owns networking, command
 execution, storage, cancellation, and every user-facing decision.
 
 For a runnable non-streaming loop, start with
 [`examples/quickstart.rs`](../examples/quickstart.rs). The
 [`examples/streaming.rs`](../examples/streaming.rs) companion covers streaming
-native tool calls. Both examples use local fixtures and perform no network or
-process I/O.
+native tool calls. The [long task example](../examples/long_task.rs)
+demonstrates command output collection and context selection. All examples
+use local fixtures and perform no network or process I/O.
 
 ## End-to-end flow
 
@@ -18,13 +19,10 @@ user input
     │
     ▼
 AgentSession::submit_user
-    │  build_user_prompt_with(protocol)
+    │  SessionTurnSpec + optional environment / selected block
     ▼
-Message history + untrusted environment context
-    │
-    ▼
-prepare_agent_request ──► preparation report
-    │                     (redaction / elision / omission)
+AgentSession::prepare_turn ──► attempt identity + replay and request reports
+    │  turn.prepared.request
     ▼
 integration-owned HTTP transport
     │
@@ -48,7 +46,8 @@ AgentSession::accept_agent_response_for
                                       integration-owned executor
                                                │
                                                ▼
-                                         observe_execution
+                                        observe_execution
+                                      or ObservationStream::finish
 ```
 
 Keep one `AgentProtocol` value for the full turn. It determines the session's
@@ -89,19 +88,118 @@ remain proposals until the session returns an `ApprovedCommand`.
 
 ## Prepare a turn
 
-1. Call `AgentSession::submit_user` and capture `model_request_token()`.
-2. Build the session instruction with `build_user_prompt_with(protocol)`.
-3. If terminal or repository context is needed, wrap it with
-   `agent_user_prompt`; `EnvironmentMeta` and `BlockContext` are encoded as
-   explicitly untrusted user-role data.
-4. Put that text in the provider `Message` history.
-5. Call `prepare_agent_request` with `AgentRequestSpec::new`.
+After `session.submit_user`, bind the protocol, delivery mode and optional
+context to the current request.
 
-When a session history exceeds its prompt budget, `build_user_prompt_with`
-keeps the newest retained user instruction whole. It fills the remaining
-space with recent complete turns and keeps approved proposals paired with
-their retained outcomes. A prompt marker reports omitted activity separately
-from the in-memory transcript retention marker.
+```rust
+use jagent::{AgentDelivery, AgentProtocol, AgentSession, ChatConfig, Provider, SessionTurnSpec};
+
+let mut session = AgentSession::new(8);
+session.submit_user("Explain the failing check")?;
+let config = ChatConfig::new(Provider::Ollama);
+let spec = SessionTurnSpec::new(AgentProtocol::Text, AgentDelivery::Complete);
+let turn = session.prepare_turn(&config, spec)?;
+assert!(turn.attempt.is_active());
+assert_eq!(turn.prompt_report.included_turns, 1);
+assert!(turn.prepared.report.redaction_enabled);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Use `spec.environment(&environment)` and `spec.block(&block)` independently
+or together. Both become untrusted user-role data. The fixed session policy
+asks the model to propose the next command with `run`, ask a necessary
+question with `say`, or give an evidence-based answer with `done`.
+On a fresh request with no selected block, it reminds the model to propose
+any necessary command before reporting a result. A selected block may
+already contain the answer. After a user reply or rejection with feedback,
+it asks the model to reconsider the next action using the latest input.
+After a recorded nonzero exit it asks the model to check the user's
+next-step instructions. Only structured session state
+and the presence of a selected block choose these fixed instructions.
+No text from the request or terminal becomes system policy. Both protocols
+retain their normal parsers and require explicit review for every proposal.
+
+In NativeTools mode the live session labels previous commands and messages
+and encodes each value as a JSON string. This avoids demonstrating a Text
+action as the expected tool-call format. Approval status and output remain
+visible. Text mode retains the canonical JSON action records. In either
+mode, `spec.legacy_prompt()` selects the original built-in instructions and
+canonical records used by the caller-managed request path. It still uses
+the current evidence selection and respects `max_replay_bytes`. The library
+never guesses a prompt policy from a model name. Compare both options on
+[complete tasks](evaluation.md#complete-tasks) before switching a deployment.
+
+Keep `turn.attempt` with `turn.prepared` through dispatch and callback.
+Preparing twice returns the same active identity. It neither consumes a
+turn nor authorizes a duplicate dispatch. A suspended, cancelled or pending
+review session returns `PrepareTurnError::NoActiveRequest`. An invalid
+configuration returns `PrepareTurnError::Provider` and leaves the attempt live.
+
+For custom message history or system policy, capture `model_request_token()`,
+call `build_user_prompt_with(protocol)`, optionally compose `agent_user_prompt`,
+and pass the resulting user message to `prepare_agent_request` with
+`AgentRequestSpec::new`. This route retains its original built-in system
+prompts. The [streaming example](../examples/streaming.rs) uses it.
+
+### Interpret replay loss
+
+`turn.prompt_report` describes the bounded UTF-8 session replay before
+environment composition or redaction. For caller-managed history,
+`build_user_prompt_with_report(protocol)` pairs the canonical JSON replay
+from `build_user_prompt_with` with its own report. Its byte counts can
+differ from a live native-tool request. Treat `SessionPrompt::text` as
+sensitive. The report and the debug view exclude text.
+
+| Field | What it measures |
+|---|---|
+| `transcript_truncated` | Earlier storage or snapshot compaction already discarded entries. |
+| `included_turns`, `omitted_turns` | Counts of retained transcript entries included or skipped during replay. Together they equal `session.transcript().len()`. |
+| `masked_observations`, `masked_output_bytes` | Included observations with output replaced by a marker, and the original size of those samples. |
+| `prompt_bytes`, `byte_limit` | Rendered replay including framing, reminders and the closing instruction, and its effective byte ceiling. |
+| `repetition` | A repeated sequence detected before the replay budget was applied. |
+
+When history fits, all entries appear in order. Under pressure the latest
+user input stays whole. Recent command results, the current instruction,
+the latest correction and failure, and one result named by the user get
+priority. A short preceding question and request can give meaning to a reply
+such as “renderer”. A rejected card may be left out of the replay if needed
+to fit its feedback. Approved commands and their outcomes stay together.
+If the latest result cannot fit, the selection avoids substituting stale
+results. These priorities do not guarantee that every large entry will fit.
+
+The named-result heuristic compares exact words in recent user inputs with
+approved commands. It prefers paths and identifiers and uses the latest
+matching read. Terminal output cannot nominate itself for retention.
+Samples over 256 bytes can become `[earlier output omitted]` while the command
+and exit status remain visible. The latest three observations get full
+samples when space permits. A tight budget can still mask the second or
+third most recent sample. Rendering never edits the stored transcript.
+
+The default best-effort limit is `MAX_SESSION_REPLAY_BYTES` (32 KiB). Use
+`spec.max_replay_bytes(bytes)` to opt into a strict budget for a model turn.
+When the requested budget is larger, the hard limit still applies. The
+strict path reserves space for the latest user input, the most recent
+approved result in the current request with its command, and any trailing
+review or retry diagnostic. It can omit the rejected command attached to
+user feedback. If this evidence cannot fit, preparation returns
+`PrepareTurnError::ReplayBudgetTooSmall { byte_limit, minimum }`. The
+attempt stays active. Retry preparation with a larger budget when possible.
+If `minimum` exceeds the hard limit, a strict replay is impossible for this
+turn. This can happen when a long command expands during JSON escaping.
+The host can present that limitation or explicitly choose best-effort replay.
+The ceiling applies before block composition and redaction. Count the
+complete request with the target tokenizer to enforce a model token limit.
+
+`session.repetition()` compares the latest reviewed commands and retained
+outcomes at a model or turn-limit boundary. It reports the shortest period
+of one through eight proposals repeated at least three times. Changed output,
+feedback, a gap in proposal IDs, an unknown result or a model diagnostic
+breaks the comparison. A reminder asks the model to reassess. Identical
+samples can hide differences in omitted bytes, and intentional polling can
+also trigger the signal. It never approves, executes, stops or retries work.
+
+### Inspect the provider request
+
 When terminal context is attached to a bounded session prompt, composition
 reserves room for the session and the bounded environment. Within the selected
 block, it reserves space for the command and working directory before sampling
@@ -330,6 +428,41 @@ Only an `ApprovedCommand` should cross into the executor. Keep its
 a real status and `Failed` for setup, timeout, or cancellation paths, then pass
 it to `observe_execution`. The older `observe` and
 `observe_execution_failure` entry points remain source-compatible shorthands.
+
+For incremental output, begin an `ObservationStream` after approval. Keep the
+collector with the owning session and proposal, feed chunks with `push`, and
+finish only once. The bytes may split UTF-8 characters and line endings.
+
+```rust
+# use jagent::{AgentSession, ApprovedCommand};
+# fn capture(session: &mut AgentSession, approved: ApprovedCommand, chunks: &[&[u8]], exit: i32)
+#     -> Result<(), jagent::SessionError> {
+let mut output = session.observation_stream(approved.proposal_id)?;
+for chunk in chunks {
+    output.push(chunk);
+}
+let report = output.finish(session, Ok(exit))?;
+assert!(report.sample_bytes <= jagent::MAX_OBSERVATION_BYTES);
+# Ok(())
+# }
+```
+
+For a timeout, use `Err(CommandExecutionFailure::TimedOut)` in place of
+`Ok(exit)`. A dropped collector records nothing. Another session with the
+same numeric proposal ID, a restored session, cancellation or a late result
+cannot consume the original collector's evidence.
+
+The collector buffers less than 8 KiB of input bytes, excluding allocation
+overhead. Invalid UTF-8 is decoded lossily. A 4 KiB sample keeps the beginning
+and end. For an unsuccessful exit or missing status, a complete diagnostic
+line of up to 1 KiB can also be retained from the omitted middle. The scan
+recognizes common compiler, test and runtime messages and stops within the
+first 4 MiB or after 32,768 lines past the head. It can miss unusual, very
+long or late diagnostics. Apply the same sampling to buffered output by
+passing the original text to `observe_execution`. The report counts raw
+input and sample bytes and flags elision and interior diagnostic retention.
+The host still bounds capture time and owns any full log it chooses to keep.
+
 Warnings from `is_dangerous` are review hints, never authorization or proof of
 safety. They recognize common destructive shell, Git, service,
 infrastructure, storage, wrapper, and review-smuggling forms, but intentionally
@@ -348,10 +481,12 @@ neither controls nor whitespace and nothing else in the pipeline rejects them.
 
 When `session.snapshot()` returns a value, serialize it with `to_json` and
 store it with integration-owned permissions and atomic replacement. If JSON
-escaping would take the snapshot over 256 KiB, capture keeps the most recent
-restorable portion of the transcript and sets `transcript_truncated`. Live
-history and snapshot compaction keep rejection feedback paired with its
-proposal. Snapshot capture preserves the live history and state. Restore
+escaping would take the snapshot over 256 KiB, capture uses the same
+priorities as live history (128 entries and 128 KiB of rendered entries).
+Compacted transcripts remain chronological and may have gaps in the middle.
+Check `transcript_truncated` before assuming complete history. Both storage
+boundaries keep rejection feedback paired with its proposal. The version-1
+schema is unchanged. Snapshot capture preserves live history and state. Restore
 untrusted bytes only through `AgentSessionSnapshot::from_json`, followed by
 `AgentSession::restore`; both encoded and semantic bounds are checked.
 Semantic restoration also binds resumable states to the final retained turn,

@@ -5,6 +5,40 @@ measure provider generation speed, HTTP latency, terminal rendering, or total
 task completion time. Both implementations preserve the same byte budgets,
 protocol validation, and explicit command-review boundary.
 
+## 2026-12-12 long session replay
+
+The [session benchmark](../examples/bench_session.rs) compares
+[`183f231d`](https://github.com/beamiter/jagent/commit/183f231d05e794d95a423dc3d34af6ea081fd8e8)
+with this checkout. Each step parses a synthetic proposal, simulates review
+and records successful output. The full loop also renders a Text replay,
+redacts it and builds an Ollama request before every step and once at the
+end. Both builds use the caller-managed `prepare_agent_request` path to
+isolate the session changes.
+
+| Steps | Output per step | Baseline full loop | Current full loop | Time change |
+|---:|---:|---:|---:|---:|
+| 5 | 40 B | 59.7 µs | 61.2 µs | +2.6% |
+| 60 | 40 B | 2.011 ms | 2.068 ms | +2.8% |
+| 240 | 40 B | 12.782 ms | 13.230 ms | +3.5% |
+| 60 | 3,900 B | 6.787 ms | 4.438 ms | −34.6% |
+| 240 | 3,900 B | 28.445 ms | 18.816 ms | −33.8% |
+
+Retention has a CPU cost. Over 240 short steps, maintaining the session alone
+took 0.816 ms before and 1.006 ms after. For 240 verbose steps, the last
+user message shrank from 32,357 to 16,512 UTF-8 bytes and the final request
+preparation fell from 112.7 to 71.4 µs. The [evidence checks](evaluation.md)
+measure which information survives the shorter replay.
+
+Run `cargo run --locked --release --example bench_session` on both revisions,
+copying the example into the baseline. Both builds used Rust 1.96.0 and
+the baseline commit's lockfile (Serde 1.0.229). Each process reports
+the median of 11 batches after three warmups. The table uses the median
+of three processes per revision on one pinned Linux CPU. The order was
+baseline, current, current, baseline, baseline, current.
+The [process measurements](benchmarks/2026-12-12-session-cpu.csv)
+include all three operations in nanoseconds. Host contention can affect
+small differences.
+
 ## 2026-12-02 terminal context serialization
 
 Selected terminal blocks now serialize directly from typed fields. Both

@@ -2289,6 +2289,17 @@ fn bounded_model_text(text: &str) -> Result<String, ProviderError> {
     Ok(text.to_string())
 }
 
+// Pin both legacy byte sequences when a consumer enables preserve_order.
+// Check the dependency's actual map order independently of RequestBody.
+#[cfg(test)]
+pub(crate) fn golden_request_body(sorted: &'static str, inserted: &'static str) -> &'static str {
+    match json!({"z": 0, "a": 0}).to_string().as_str() {
+        r#"{"a":0,"z":0}"# => sorted,
+        r#"{"z":0,"a":0}"# => inserted,
+        _ => panic!("unrecognized serde_json map order"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2936,15 +2947,24 @@ mod tests {
         let golden = [
             (
                 Provider::Anthropic,
-                r#"{"max_tokens":512,"messages":[{"content":"orphan","role":"assistant"}],"model":"test-model","system":"sys"}"#,
+                golden_request_body(
+                    r#"{"max_tokens":512,"messages":[{"content":"orphan","role":"assistant"}],"model":"test-model","system":"sys"}"#,
+                    r#"{"model":"test-model","max_tokens":512,"messages":[{"role":"assistant","content":"orphan"}],"system":"sys"}"#,
+                ),
             ),
             (
                 Provider::OpenAiCompatible,
-                r#"{"max_tokens":512,"messages":[{"content":"sys","role":"system"},{"content":"orphan","role":"assistant"}],"model":"test-model"}"#,
+                golden_request_body(
+                    r#"{"max_tokens":512,"messages":[{"content":"sys","role":"system"},{"content":"orphan","role":"assistant"}],"model":"test-model"}"#,
+                    r#"{"model":"test-model","max_tokens":512,"messages":[{"role":"system","content":"sys"},{"role":"assistant","content":"orphan"}]}"#,
+                ),
             ),
             (
                 Provider::Ollama,
-                r#"{"messages":[{"content":"sys","role":"system"},{"content":"orphan","role":"assistant"}],"model":"test-model","options":{"num_predict":512},"stream":false}"#,
+                golden_request_body(
+                    r#"{"messages":[{"content":"sys","role":"system"},{"content":"orphan","role":"assistant"}],"model":"test-model","options":{"num_predict":512},"stream":false}"#,
+                    r#"{"model":"test-model","messages":[{"role":"system","content":"sys"},{"role":"assistant","content":"orphan"}],"stream":false,"options":{"num_predict":512}}"#,
+                ),
             ),
         ];
         for (provider, expected_body) in golden {

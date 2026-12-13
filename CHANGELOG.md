@@ -9,12 +9,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Long sessions prioritize the current request, review feedback, recent
+  results, the latest failure and one user-referenced result. Truncated
+  histories remain chronological and can contain gaps. The same byte limits,
+  approval rules and version-1 snapshot format apply.
+- Session replay can replace older verbose output with a marker under
+  pressure. Repeated reviewed steps can trigger a reminder to reassess.
+  A failed command's 4 KiB sample can preserve a middle diagnostic line.
+- Updated the locked Serde crates from 1.0.229 to 1.0.230. The library's
+  dependency requirements are unchanged.
 - A snapshot with a pending model turn restores to a retryable unknown-result
   diagnostic. Resolve the outstanding request with its owner before rearming
   local reply ingestion. The snapshot retains its original wire version.
 
 ### Added
 
+- `AgentSession::prepare_turn` pairs a live attempt with its session
+  instructions, redacted request, response decoder and context report.
+  `SessionTurnSpec` accepts optional environment and selected block context.
+  Its optional `max_replay_bytes` limit reports the required minimum if
+  recent evidence cannot fit. NativeTools uses labeled command and message
+  records. `legacy_prompt()` selects the original built-in instructions
+  and canonical JSON replay in either protocol.
+- `AgentSession::observation_stream` samples incremental command output
+  against the approved proposal and its owning session. `ObservationReport`
+  exposes byte counts, elision and diagnostic retention.
+- `build_user_prompt_with_report` and `repetition` expose content-free
+  diagnostics for replay loss and repeated command sequences.
+- Added a [long task example](examples/long_task.rs) and reproducible
+  [session evaluation](docs/evaluation.md) with an offline CI check.
 - Typed research feedback checks visible context trial statuses and exact
   decimal scores, with numeric equivalence and omitted-history compatibility.
   Complete histories reject unknown feedback trial identities.

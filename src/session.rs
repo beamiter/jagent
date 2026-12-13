@@ -4,6 +4,15 @@
 //! value to the caller; this module has no PTY, shell, process, or UI access and
 //! therefore cannot execute a command by itself.
 
+mod context;
+mod observation;
+mod prepare;
+mod repetition;
+pub use context::{SessionPrompt, SessionPromptReport};
+pub use observation::{ObservationReport, ObservationStream};
+pub use prepare::{PrepareTurnError, PreparedSessionTurn, SessionTurnSpec};
+pub use repetition::Repetition;
+
 use crate::provider::json_string_contents_len;
 use crate::redact::{redact_plain_secrets_cow, redact_private_keys_outside};
 use crate::safety::{is_dangerous, validate_command_text, CommandTextError, MAX_COMMAND_BYTES};
@@ -22,10 +31,12 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const MAX_TRANSCRIPT_BYTES: usize = 32 * 1024;
+/// Hard cap on a rendered session replay before environment and block composition.
+pub const MAX_SESSION_REPLAY_BYTES: usize = 32 * 1024;
 const MAX_STORED_TRANSCRIPT_BYTES: usize = 128 * 1024;
 const MAX_STORED_TRANSCRIPT_ENTRIES: usize = 128;
-const MAX_OBSERVATION_BYTES: usize = 4 * 1024;
+/// Maximum retained output or execution failure detail per approved proposal.
+pub const MAX_OBSERVATION_BYTES: usize = 4 * 1024;
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 const PROMPT_SEPARATOR: &str = "\n\n";
 const TEXT_PROMPT_CLOSING: &str =
@@ -107,34 +118,80 @@ pub enum Turn {
     ProtocolError(String),
 }
 
+// Keep the original JSON transcript for caller-managed histories. A live
+// native-tool request uses labeled, JSON-quoted values so the history does
+// not demonstrate the other protocol's action syntax. The same framing is
+// used for rendering, exact budget accounting and decoded-field redaction.
+#[derive(Clone, Copy)]
+struct ActionFrame {
+    prefix: &'static str,
+    suffix: &'static str,
+    limit: usize,
+}
+
+impl ActionFrame {
+    fn append(self, prompt: &mut String, text: &str) {
+        prompt.push_str(self.prefix);
+        prompt.push_str(&serde_json::to_string(text).expect("a prompt string serializes to JSON"));
+        prompt.push_str(self.suffix);
+    }
+
+    fn bytes(self, text: &str) -> usize {
+        self.prefix.len() + 2 + json_string_contents_len(text) + self.suffix.len()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActionLayout {
+    Json,
+    Labels,
+}
+
+impl ActionLayout {
+    fn say(self) -> ActionFrame {
+        let (prefix, suffix) = match self {
+            Self::Json => (r#"Assistant: {"action":"say","message":"#, "}"),
+            Self::Labels => ("Assistant message: ", ""),
+        };
+        ActionFrame {
+            prefix,
+            suffix,
+            limit: MAX_MESSAGE_BYTES,
+        }
+    }
+
+    fn run(self) -> ActionFrame {
+        let (prefix, suffix) = match self {
+            Self::Json => (r#"Assistant: {"action":"run","command":"#, "}"),
+            Self::Labels => ("Proposed command: ", ""),
+        };
+        ActionFrame {
+            prefix,
+            suffix,
+            limit: MAX_COMMAND_BYTES,
+        }
+    }
+}
+
 impl Turn {
     const USER_PREFIX: &str = "User: ";
     const THOUGHT_PREFIX: &str = "Assistant (thought): ";
-    const SAY_PREFIX: &str = r#"Assistant: {"action":"say","message":"#;
-    const RUN_PREFIX: &str = r#"Assistant: {"action":"run","command":"#;
     const OUTPUT_PREFIX: &str = "Output (exit=";
     const OUTPUT_SEPARATOR: &str = "):\n";
     const ERROR_PREFIX: &str = "[previous Agent turn failed: ";
 
-    fn append_prompt(&self, prompt: &mut String) {
+    fn append_prompt(&self, prompt: &mut String, actions: ActionLayout) {
         match self {
             Self::User(message) => write!(prompt, "{}{message}", Self::USER_PREFIX),
             Self::AssistantThought(thought) => write!(prompt, "{}{thought}", Self::THOUGHT_PREFIX),
             Self::AssistantSay(message) => {
-                prompt.push_str(Self::SAY_PREFIX);
-                prompt.push_str(
-                    &serde_json::to_string(message).expect("a prompt string serializes to JSON"),
-                );
-                prompt.push('}');
+                actions.say().append(prompt, message);
                 Ok(())
             }
             Self::AssistantProposed {
                 command, status, ..
             } => {
-                prompt.push_str(Self::RUN_PREFIX);
-                prompt.push_str(
-                    &serde_json::to_string(command).expect("a command string serializes to JSON"),
-                );
+                actions.run().append(prompt, command);
                 prompt.push_str(Self::proposal_prompt_suffix(*status));
                 Ok(())
             }
@@ -156,25 +213,22 @@ impl Turn {
     #[cfg(test)]
     fn to_prompt(&self) -> String {
         let mut prompt = String::new();
-        self.append_prompt(&mut prompt);
+        self.append_prompt(&mut prompt, ActionLayout::Json);
         prompt
     }
 
     fn prompt_len(&self) -> usize {
+        self.rendered_len(ActionLayout::Json)
+    }
+
+    fn rendered_len(&self, actions: ActionLayout) -> usize {
         match self {
             Self::User(message) => Self::USER_PREFIX.len() + message.len(),
             Self::AssistantThought(thought) => Self::THOUGHT_PREFIX.len() + thought.len(),
-            Self::AssistantSay(message) => {
-                Self::SAY_PREFIX.len() + json_string_contents_len(message) + b"\"\"}".len()
-            }
+            Self::AssistantSay(message) => actions.say().bytes(message),
             Self::AssistantProposed {
                 command, status, ..
-            } => {
-                Self::RUN_PREFIX.len()
-                    + json_string_contents_len(command)
-                    + 2 // Quotation marks around the command.
-                    + Self::proposal_prompt_suffix(*status).len()
-            }
+            } => actions.run().bytes(command) + Self::proposal_prompt_suffix(*status).len(),
             Self::Observation {
                 exit_code,
                 output_sample,
@@ -194,11 +248,11 @@ impl Turn {
 
     fn proposal_prompt_suffix(status: ProposalStatus) -> &'static str {
         match status {
-            ProposalStatus::Pending => "}\n[awaiting user approval]",
-            ProposalStatus::Approved => "}\n[user approved; awaiting/received output]",
-            ProposalStatus::Rejected => "}\n[user rejected this proposal]",
+            ProposalStatus::Pending => "\n[awaiting user approval]",
+            ProposalStatus::Approved => "\n[user approved; awaiting/received output]",
+            ProposalStatus::Rejected => "\n[user rejected this proposal]",
             ProposalStatus::ManualReview => {
-                "}\n[user moved this command to the prompt for manual review; it was not executed]"
+                "\n[user moved this command to the prompt for manual review; it was not executed]"
             }
         }
     }
@@ -206,51 +260,66 @@ impl Turn {
 
 struct AssistantReplay {
     range: Range<usize>,
-    prefix: &'static str,
+    frame: ActionFrame,
     payload: String,
 }
 
-fn replayed_assistant_actions(input: &str) -> impl Iterator<Item = AssistantReplay> + '_ {
-    input
-        .match_indices("Assistant: {")
-        .filter_map(|(start, _)| {
-            if start != 0 && input.as_bytes()[start - 1] != b'\n' {
-                return None;
-            }
-            let line = input[start..].split('\n').next()?;
-            let (prefix, quoted, max_bytes) =
-                if let Some(quoted) = line.strip_prefix(Turn::SAY_PREFIX) {
-                    (Turn::SAY_PREFIX, quoted, MAX_MESSAGE_BYTES)
-                } else {
-                    (
-                        Turn::RUN_PREFIX,
-                        line.strip_prefix(Turn::RUN_PREFIX)?,
-                        MAX_COMMAND_BYTES,
-                    )
-                };
-            let quoted = quoted.strip_suffix('}')?;
-            if quoted.len() > max_bytes * 6 + 2
-                || !quoted.starts_with('"')
-                || !quoted.ends_with('"')
-            {
-                return None;
-            }
-            let payload: String = serde_json::from_str(quoted).ok()?;
-            (payload.len() <= max_bytes).then_some(AssistantReplay {
-                range: start..start + line.len(),
-                prefix,
-                payload,
-            })
+fn replayed_assistant_actions(
+    input: &str,
+    actions: ActionLayout,
+) -> impl Iterator<Item = AssistantReplay> + '_ {
+    // The original layout has a shared prefix. Skip large stretches of
+    // output without visiting every line. Labels need a line scan and
+    // can also appear alongside copied JSON records in terminal data.
+    let (json, labels) = match actions {
+        ActionLayout::Json => (input, ""),
+        ActionLayout::Labels => ("", input),
+    };
+    let records = json.match_indices("Assistant: {").filter_map(|(start, _)| {
+        if start != 0 && json.as_bytes()[start - 1] != b'\n' {
+            return None;
+        }
+        Some((start, json[start..].split('\n').next()?))
+    });
+    let mut offset = 0;
+    let lines = labels.split_terminator('\n').map(move |line| {
+        let start = offset;
+        offset += line.len() + 1;
+        (start, line)
+    });
+    records.chain(lines).filter_map(move |(start, line)| {
+        let frame = if line.starts_with(ActionLayout::Json.say().prefix) {
+            ActionLayout::Json.say()
+        } else if line.starts_with(ActionLayout::Json.run().prefix) {
+            ActionLayout::Json.run()
+        } else if actions == ActionLayout::Labels && line.starts_with(actions.say().prefix) {
+            actions.say()
+        } else if actions == ActionLayout::Labels && line.starts_with(actions.run().prefix) {
+            actions.run()
+        } else {
+            return None;
+        };
+        let quoted = line[frame.prefix.len()..].strip_suffix(frame.suffix)?;
+        if quoted.len() > frame.limit * 6 + 2 || !quoted.starts_with('"') || !quoted.ends_with('"')
+        {
+            return None;
+        }
+        let payload: String = serde_json::from_str(quoted).ok()?;
+        (payload.len() <= frame.limit).then_some(AssistantReplay {
+            range: start..start + line.len(),
+            frame,
+            payload,
         })
+    })
 }
 
 /// Redact the decoded fields of replayed assistant actions in a session
 /// prompt. The actions remain user-role data. Other lines retain the normal
 /// redaction rules, including PEM blocks that span record-shaped text.
-pub(crate) fn redact_assistant_replay(input: &str) -> Cow<'_, str> {
+pub(crate) fn redact_assistant_replay(input: &str, actions: ActionLayout) -> Cow<'_, str> {
     let without_keys = redact_private_keys_outside(
         input,
-        replayed_assistant_actions(input).map(|record| record.range),
+        replayed_assistant_actions(input, actions).map(|record| record.range),
     );
     if !is_bounded_session_prompt(input) {
         return match without_keys {
@@ -264,7 +333,7 @@ pub(crate) fn redact_assistant_replay(input: &str) -> Cow<'_, str> {
     let text = without_keys.as_ref();
     let mut edits = Vec::new();
     let mut previous = 0;
-    for record in replayed_assistant_actions(text) {
+    for record in replayed_assistant_actions(text, actions) {
         let plain = previous..record.range.start;
         let redacted = redact_plain_secrets_cow(&text[plain.clone()]);
         if redacted != text[plain.clone()] {
@@ -273,9 +342,9 @@ pub(crate) fn redact_assistant_replay(input: &str) -> Cow<'_, str> {
         previous = record.range.end;
         let redacted = redact_plain_secrets_cow(&record.payload);
         if redacted != record.payload {
-            let payload = serde_json::to_string(redacted.as_ref())
-                .expect("a replayed action string serializes to JSON");
-            edits.push((record.range, format!("{}{payload}}}", record.prefix)));
+            let mut action = String::new();
+            record.frame.append(&mut action, &redacted);
+            edits.push((record.range, action));
         }
     }
     let tail = redact_plain_secrets_cow(&text[previous..]);
@@ -874,6 +943,8 @@ impl AgentSession {
         }
     }
 
+    /// Retained entries in chronological order. Compaction may skip portions
+    /// of the middle to keep the current request and supporting evidence.
     pub fn transcript(&self) -> &[Turn] {
         &self.transcript
     }
@@ -990,8 +1061,9 @@ impl AgentSession {
     /// of the same identity; this method does not start another request.
     ///
     /// Every transition into [`AgentState::AwaitingModel`] creates a fresh
-    /// identity, including retry, rejection, command observation, and snapshot
-    /// restoration. Record a failed attempt with [`Self::model_failed_for`]
+    /// identity, including retry, rejection and command observation. A
+    /// restored in-flight request stays suspended until explicit retry.
+    /// Record a failed attempt with [`Self::model_failed_for`]
     /// before calling [`Self::retry_model`] to dispatch a replacement.
     pub fn model_request_token(&self) -> Option<ModelRequestToken> {
         self.model_request
@@ -1353,6 +1425,11 @@ impl AgentSession {
         Ok(command)
     }
 
+    /// Record a normal process exit and bounded output for an approved command.
+    /// Successful output uses [`sample_observation`]. On nonzero exit, one
+    /// complete diagnostic line of up to 1 KiB in the omitted middle may also
+    /// be kept, within the same [`MAX_OBSERVATION_BYTES`] limit. For incremental
+    /// input use [`Self::observation_stream`].
     pub fn observe(
         &mut self,
         id: ProposalId,
@@ -1364,7 +1441,11 @@ impl AgentSession {
         self.push_turn(Turn::Observation {
             proposal_id: id,
             exit_code,
-            output_sample: sample_observation(output),
+            output_sample: if exit_code == 0 {
+                sample_observation(output)
+            } else {
+                observation::sample_failure(output)
+            },
         });
         self.request_next_model_or_limit();
         Ok(())
@@ -1372,7 +1453,7 @@ impl AgentSession {
 
     /// Record one typed execution outcome against the approved proposal.
     ///
-    /// This is the preferred integration entry point because its enum makes
+    /// This is the preferred entry point for buffered output. Its enum makes
     /// the presence or absence of a normal exit status explicit. The legacy
     /// [`Self::observe`] and [`Self::observe_execution_failure`] methods remain
     /// available for source compatibility and implement the same transitions.
@@ -1439,7 +1520,7 @@ impl AgentSession {
             id.get(),
             failure.prompt_description()
         );
-        let detail = sample_observation(detail);
+        let detail = observation::sample_failure(detail);
         if detail.trim().is_empty() {
             message.push('.');
         } else {
@@ -1469,40 +1550,10 @@ impl AgentSession {
     /// The transcript body itself is protocol-independent: past actions are
     /// always rendered as the canonical JSON shapes, which stay an unambiguous
     /// record of what was proposed and how the user ruled on it.
-    /// When the history exceeds the prompt budget, the newest retained user
-    /// instruction stays whole and the remaining space goes to recent complete
-    /// transcript entries. An omission marker identifies the shortened history.
+    /// For longer tasks, see [`Self::build_user_prompt_with_report`] for
+    /// retention priorities and output-masking diagnostics.
     pub fn build_user_prompt_with(&self, protocol: AgentProtocol) -> String {
-        let stored_omission = self.transcript_truncated.then_some(STORED_HISTORY_OMITTED);
-        let closing = match protocol {
-            AgentProtocol::Text => TEXT_PROMPT_CLOSING,
-            AgentProtocol::NativeTools => NATIVE_PROMPT_CLOSING,
-        };
-        let framing_bytes =
-            closing.len() + stored_omission.map_or(0, |line| line.len() + PROMPT_SEPARATOR.len());
-        let total_bytes = self.transcript_bytes.prompt
-            + self.transcript.len() * PROMPT_SEPARATOR.len()
-            + framing_bytes;
-        let mut prompt = String::with_capacity(total_bytes.min(MAX_TRANSCRIPT_BYTES));
-        if let Some(line) = stored_omission {
-            append_prompt_entry(&mut prompt, line);
-        }
-
-        let recent = if total_bytes <= MAX_TRANSCRIPT_BYTES {
-            self.transcript.as_slice()
-        } else {
-            let turn_budget = MAX_TRANSCRIPT_BYTES
-                - framing_bytes
-                - PROMPT_HISTORY_OMITTED.len()
-                - PROMPT_SEPARATOR.len();
-            let (earlier_user, recent) = prompt_excerpt(&self.transcript, turn_budget);
-            append_prompt_turns(&mut prompt, earlier_user);
-            append_prompt_entry(&mut prompt, PROMPT_HISTORY_OMITTED);
-            recent
-        };
-        append_prompt_turns(&mut prompt, recent);
-        prompt.push_str(closing);
-        prompt
+        self.build_user_prompt_with_report(protocol).text
     }
 
     fn update_pending_proposal<T>(
@@ -1616,21 +1667,30 @@ impl AgentSession {
     }
 
     fn compact_transcript(&mut self) {
-        let mut first = 0;
-        while self.transcript.len() - first > 1
-            && (self.transcript.len() - first > MAX_STORED_TRANSCRIPT_ENTRIES
-                || self.transcript_bytes.prompt > MAX_STORED_TRANSCRIPT_BYTES)
+        let mut count = self.transcript.len();
+        if count <= MAX_STORED_TRANSCRIPT_ENTRIES
+            && self.transcript_bytes.prompt <= MAX_STORED_TRANSCRIPT_BYTES
         {
-            let end = first + oldest_transcript_unit_len(&self.transcript[first..]);
-            for turn in &self.transcript[first..end] {
+            return;
+        }
+        // At most one newly pushed turn can be over the retained entry cap.
+        let mut retain = [true; MAX_STORED_TRANSCRIPT_ENTRIES + 1];
+        for unit in context::eviction_order(&self.transcript) {
+            for turn in &self.transcript[unit.clone()] {
                 self.transcript_bytes.remove(turn);
             }
-            first = end;
+            count -= unit.len();
+            retain[unit].fill(false);
+            if count <= MAX_STORED_TRANSCRIPT_ENTRIES
+                && self.transcript_bytes.prompt <= MAX_STORED_TRANSCRIPT_BYTES
+            {
+                break;
+            }
         }
-        if first > 0 {
-            self.transcript.drain(..first);
-            self.transcript_truncated = true;
-        }
+        let mut keep = retain.into_iter();
+        self.transcript
+            .retain(|_| keep.next().expect("bounded transcript"));
+        self.transcript_truncated = true;
     }
 
     fn ready_or_limited(&self) -> AgentState {
@@ -1661,8 +1721,9 @@ impl AgentSession {
     /// Capture a serializable snapshot for cross-restart persistence.
     ///
     /// If JSON encoding would exceed [`MAX_AGENT_SNAPSHOT_JSON_BYTES`], the
-    /// snapshot retains the latest restorable transcript suffix and sets its
-    /// truncation flag. The live transcript and session state are untouched.
+    /// snapshot prefers the current instruction, latest correction and failed
+    /// execution alongside recent history, and sets its truncation flag.
+    /// The live transcript and session state are untouched.
     ///
     /// Cancelled and empty sessions return `None`: there is nothing worth
     /// resuming and a cancelled token cannot be revived meaningfully.
@@ -1689,28 +1750,34 @@ impl AgentSession {
         let header_bytes = crate::json::encoded_len(&snapshot, limit).ok()?;
         let mut encoded_bytes =
             header_bytes + self.transcript_bytes.json + (self.transcript.len() - 1);
-        let mut first = 0;
-        if encoded_bytes > limit {
+        if encoded_bytes <= limit {
+            snapshot.transcript = self.transcript.clone();
+        } else {
             // Writing `true` instead of `false` saves one byte. A snapshot
             // can use that byte only if it actually drops some history.
             encoded_bytes -= usize::from(!snapshot.transcript_truncated);
             snapshot.transcript_truncated = true;
-            loop {
-                let retained = &self.transcript[first..];
-                let count = oldest_transcript_unit_len(retained);
-                if count >= retained.len() {
-                    return None;
-                }
-                for turn in &retained[..count] {
+            let mut retain = [true; MAX_STORED_TRANSCRIPT_ENTRIES];
+            for unit in context::eviction_order(&self.transcript) {
+                for turn in &self.transcript[unit.clone()] {
                     encoded_bytes -= TranscriptBytes::encoded_turn_len(turn) + 1;
                 }
-                first += count;
+                retain[unit].fill(false);
                 if encoded_bytes <= limit {
                     break;
                 }
             }
+            if encoded_bytes > limit {
+                return None;
+            }
+            snapshot.transcript = self
+                .transcript
+                .iter()
+                .zip(retain)
+                .filter(|(_, keep)| *keep)
+                .map(|(turn, _)| turn.clone())
+                .collect();
         }
-        snapshot.transcript = self.transcript[first..].to_vec();
         Some(snapshot)
     }
 
@@ -1893,7 +1960,7 @@ fn validate_snapshot_transcript(
                 // prefix of the model action parsed in the same turn.  Bind
                 // that otherwise counter-free text to the immediately
                 // following action before it is allowed back into a prompt.
-                // Front compaction can remove the thought while retaining its
+                // Compaction can remove the thought while retaining its
                 // action, but it never separates a retained thought from that
                 // action.
                 if !matches!(
@@ -2894,15 +2961,15 @@ fn append_prompt_entry(prompt: &mut String, entry: &str) {
     prompt.push_str(PROMPT_SEPARATOR);
 }
 
-fn append_prompt_turns(prompt: &mut String, turns: &[Turn]) {
+fn append_prompt_turns(prompt: &mut String, turns: &[Turn], actions: ActionLayout) {
     for turn in turns {
-        turn.append_prompt(prompt);
+        turn.append_prompt(prompt, actions);
         prompt.push_str(PROMPT_SEPARATOR);
     }
 }
 
 pub(crate) fn is_bounded_session_prompt(prompt: &str) -> bool {
-    prompt.len() <= MAX_TRANSCRIPT_BYTES
+    prompt.len() <= MAX_SESSION_REPLAY_BYTES
         && [TEXT_PROMPT_CLOSING, NATIVE_PROMPT_CLOSING]
             .into_iter()
             .any(|closing| {
@@ -2912,66 +2979,12 @@ pub(crate) fn is_bounded_session_prompt(prompt: &str) -> bool {
             })
 }
 
-fn prompt_excerpt(transcript: &[Turn], mut budget: usize) -> (&[Turn], &[Turn]) {
-    fn entry_bytes(turns: &[Turn]) -> usize {
-        turns
-            .iter()
-            .map(|turn| turn.prompt_len() + PROMPT_SEPARATOR.len())
-            .sum()
-    }
-
-    // A single User turn is bounded to 16 KiB before transcript framing. If
-    // this user entry is rejection feedback, reserve its proposal as well
-    // when there is room for the pair.
-    let reserved = transcript
-        .iter()
-        .rposition(|turn| matches!(turn, Turn::User(_)))
-        .map(|index| {
-            let end = index + 1;
-            let start = prompt_unit_start(&transcript[..end]);
-            let bytes = entry_bytes(&transcript[start..end]);
-            let (start, bytes) = if bytes <= budget {
-                (start, bytes)
-            } else {
-                (index, entry_bytes(&transcript[index..end]))
-            };
-            budget -= bytes;
-            start..end
-        });
-
-    let mut first = transcript.len();
-    while first > 0 {
-        if let Some(reserved) = reserved.as_ref().filter(|range| range.end == first) {
-            first = reserved.start;
-            continue;
-        }
-        let start = prompt_unit_start(&transcript[..first]);
-        let required = entry_bytes(&transcript[start..first]);
-        if required > budget {
-            break;
-        }
-        budget -= required;
-        first = start;
-    }
-    let earlier_user = reserved
-        .filter(|range| range.end <= first)
-        .map_or(&[][..], |range| &transcript[range]);
-    (earlier_user, &transcript[first..])
-}
-
 fn prompt_unit_start(prefix: &[Turn]) -> usize {
     let last = prefix.len() - 1;
     let [.., preceding, current] = prefix else {
         return last;
     };
     last - usize::from(is_bound_transcript_pair(preceding, current))
-}
-
-fn oldest_transcript_unit_len(transcript: &[Turn]) -> usize {
-    match transcript {
-        [proposal, following, ..] if is_bound_transcript_pair(proposal, following) => 2,
-        _ => 1,
-    }
 }
 
 fn is_bound_transcript_pair(proposal: &Turn, following: &Turn) -> bool {
@@ -2995,6 +3008,9 @@ fn stored_transcript_bytes(transcript: &[Turn]) -> usize {
     })
 }
 
+/// Sample the beginning and end of output within [`MAX_OBSERVATION_BYTES`].
+/// Pass the original output to [`AgentSession::observe`] to allow diagnostic
+/// selection when the command exits unsuccessfully.
 pub fn sample_observation(output: &str) -> String {
     elide_middle(output, MAX_OBSERVATION_BYTES)
 }
@@ -3867,9 +3883,10 @@ mod tests {
         let pending = accept_run_proposal(&mut session, "git status");
         assert!(session.transcript_truncated());
         assert!(matches!(
-            session.transcript().first(),
-            Some(Turn::AssistantProposed { id, status: ProposalStatus::Rejected, .. })
-                if id.get() == 2
+            session.transcript(),
+            [Turn::User(task), Turn::AssistantProposed { id, status: ProposalStatus::Rejected, .. },
+                Turn::User(feedback), ..]
+                if task == "inspect the repository" && id.get() == 2 && feedback == "correction 1"
         ));
         assert_eq!(session.pending_proposal().unwrap().id, pending);
         assert_snapshot_roundtrips(&session);
@@ -3884,14 +3901,18 @@ mod tests {
             let _approved = session.approve(id).unwrap();
             session.observe(id, 0, "sample").unwrap();
         }
-        // Version-1 snapshots originally trimmed one oldest entry at a time.
-        // Adding the next proposal used to trim only this observation's card.
-        let observation = session.transcript()[1].clone();
-        assert!(matches!(observation, Turn::Observation { .. }));
         let pending = accept_run_proposal(&mut session, "pwd");
-        let safe_suffix = session.transcript().to_vec();
+        // Construct the exact legacy prefix independently of today's retention
+        // policy. The old 128-entry window began with result #1, followed by
+        // complete pairs #2..=64 and the new pending proposal.
         let mut old = session.snapshot().unwrap();
-        old.transcript.insert(0, observation);
+        assert!(matches!(&old.transcript[0], Turn::User(task) if task == "inspect directories"));
+        let safe_suffix = old.transcript[1..].to_vec();
+        old.transcript[0] = Turn::Observation {
+            proposal_id: ProposalId(1),
+            exit_code: 0,
+            output_sample: "sample".into(),
+        };
         assert_eq!(old.transcript().len(), MAX_STORED_TRANSCRIPT_ENTRIES);
         assert!(old.transcript_truncated());
         let encoded = old.to_json().unwrap();
@@ -5024,7 +5045,7 @@ mod tests {
         }
 
         assert_eq!(session.transcript().len(), 2);
-        assert!(session.build_user_prompt().len() <= MAX_TRANSCRIPT_BYTES + 128);
+        assert!(session.build_user_prompt().len() <= MAX_SESSION_REPLAY_BYTES + 128);
         assert!(session.build_user_prompt().contains("network error 99"));
     }
 
@@ -5919,10 +5940,10 @@ mod tests {
                 entries.push(closing.into());
                 let joined = entries.join(PROMPT_SEPARATOR);
                 let prompt = session.build_user_prompt_with(protocol);
-                if joined.len() <= MAX_TRANSCRIPT_BYTES {
+                if joined.len() <= MAX_SESSION_REPLAY_BYTES {
                     assert_eq!(prompt, joined);
                 } else {
-                    assert!(prompt.len() <= MAX_TRANSCRIPT_BYTES);
+                    assert!(prompt.len() <= MAX_SESSION_REPLAY_BYTES);
                     assert!(prompt.contains(PROMPT_HISTORY_OMITTED));
                     assert_eq!(
                         prompt.starts_with(STORED_HISTORY_OMITTED),

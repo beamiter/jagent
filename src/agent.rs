@@ -22,6 +22,7 @@ use crate::provider::{
 };
 use crate::redact::redact_plain_secrets_cow;
 use crate::response::{AgentResponse, AgentStream};
+use crate::session::ActionLayout;
 use crate::tools::AgentProtocol;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +201,16 @@ pub fn prepare_agent_request(
     config: &ChatConfig,
     spec: AgentRequestSpec<'_>,
 ) -> Result<PreparedAgentRequest, ProviderError> {
+    prepare_with_layout(config, spec, ActionLayout::Json)
+}
+
+// A live native-tool session renders quoted values with labels. Pass that
+// decision through to redaction without inferring the format from user text.
+pub(crate) fn prepare_with_layout(
+    config: &ChatConfig,
+    spec: AgentRequestSpec<'_>,
+    actions: ActionLayout,
+) -> Result<PreparedAgentRequest, ProviderError> {
     // Reject bad settings before scanning potentially large context for
     // secrets. The provider builder repeats validation at its own boundary.
     config.validate()?;
@@ -234,7 +245,7 @@ pub fn prepare_agent_request(
     let prepared_history = if spec.redact_secrets {
         bound_history_turns_with_report(spec.history, |message| {
             if message.role == Role::User {
-                redact_user_prompt(&message.text)
+                redact_user_prompt(&message.text, actions)
             } else {
                 let text = redact_plain_secrets_cow(&message.text);
                 let changed = text.as_ref() != message.text;

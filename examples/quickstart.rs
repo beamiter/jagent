@@ -1,6 +1,6 @@
 use jagent::{
-    agent_user_prompt, prepare_agent_request, AgentProtocol, AgentRequestSpec, AgentSession,
-    ChatConfig, EnvironmentMeta, Message, ModelOutcome, Provider, Role,
+    AgentDelivery, AgentProtocol, AgentSession, ChatConfig, EnvironmentMeta, ModelOutcome,
+    Provider, SessionTurnSpec,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -13,7 +13,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     session.submit_user(format!(
         "show the current directory; an accidental token was pasted: {SECRET}"
     ))?;
-    let attempt = session.model_request_token().expect("model turn is live");
 
     let environment = EnvironmentMeta {
         cwd: "/workspace/jagent".into(),
@@ -21,14 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         os: "linux".into(),
         git: None,
     };
-    let history = [Message {
-        role: Role::User,
-        text: agent_user_prompt(
-            &session.build_user_prompt_with(protocol),
-            &environment,
-            None,
-        ),
-    }];
+    let spec = SessionTurnSpec::new(protocol, AgentDelivery::Complete).environment(&environment);
 
     // This loopback configuration needs no API key. jagent remains sans-IO,
     // so constructing the request cannot contact the endpoint.
@@ -40,7 +32,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_tokens: 512,
         temperature: Some(0.0),
     };
-    let prepared = prepare_agent_request(&config, AgentRequestSpec::new(&history, protocol))?;
+    let turn = session.prepare_turn(&config, spec)?;
+    let prepared = &turn.prepared;
+    assert_eq!(turn.prompt_report.included_turns, 1);
 
     assert_eq!(
         prepared.request.url,
@@ -78,7 +72,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(20)
     );
 
-    let outcome = session.accept_agent_response_for(&attempt, &response)?;
+    let outcome = session.accept_agent_response_for(&turn.attempt, &response)?;
     let ModelOutcome::Proposal {
         id,
         command,

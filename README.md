@@ -23,6 +23,7 @@ integration used by anvil, ember, forge, and frost.
 | Providers | Anthropic Messages, OpenAI-compatible Chat Completions, and Ollama `/api/chat` |
 | Action protocols | Strict JSON-in-text and provider-native tools |
 | Delivery | Bounded complete-response decoding and incremental SSE/NDJSON streaming |
+| Long tasks | Prioritized session replay, bounded command output, and repeated-step diagnostics |
 | Execution | Never performed by this crate; every command becomes a proposal requiring explicit approval |
 | Runtime coupling | None: no HTTP client, async runtime, process, PTY, storage, or UI dependency |
 | Rust baseline | Rust 1.86 (edition 2021) |
@@ -37,6 +38,10 @@ Documentation:
   through the same review state machine.
 - [Recovery example](examples/recovery.rs) — retry identity, late callbacks,
   content-free progress, restored review, and task completion.
+- [Long task example](examples/long_task.rs) — a compiler error preserved
+  across a dozen verbose reports, with incremental input and redaction.
+- [Session evaluation](docs/evaluation.md) — reproducible context checks and
+  optional offline model comparisons.
 - [Migration notes](docs/jterm4-migration.md) — compatibility guidance for
   `jterm_core` and existing terminal consumers.
 - [Changelog](CHANGELOG.md) — release history and compatibility notes.
@@ -45,20 +50,18 @@ Documentation:
 
 ## Quick start
 
-The recommended 0.7 path keeps the request protocol, matching system prompt,
-redaction policy, response decoder, and session ingestion together:
+The checkout's new `AgentSession::prepare_turn` API builds a request for a
+live model attempt. For caller-managed history or custom system instructions,
+use `prepare_agent_request` with `AgentRequestSpec`.
 
-1. Submit user input to an `AgentSession` and capture its
-   `model_request_token()` for this attempt.
-2. Encode terminal/environment context as untrusted user-role data.
-3. Call `prepare_agent_request`; high-confidence secret redaction is on by
-   default, with counts for retained-turn redaction, elision, and omission.
-4. Perform the returned HTTP request with your own transport.
-5. Decode bytes with `prepared.parse_response`; the prepared request keeps the
-   provider, protocol, and non-streaming delivery mode paired for you.
-6. Ingest with `accept_agent_response_for` and that attempt's token, then
-   display every proposed command. Only `approve` returns an
-   `ApprovedCommand`, and the integration must still execute it deliberately.
+1. Submit user input and select a protocol and delivery mode with
+   `SessionTurnSpec`. Optionally attach an environment and a selected block.
+2. Call `session.prepare_turn`. Keep the returned attempt identity, inspect
+   the replay and redaction reports, and send the request with your transport.
+3. Decode the reply with the matching prepared request. Pass it and the
+   attempt identity to `accept_agent_response_for`.
+4. Present each proposal for review. Only an explicit approval yields an
+   `ApprovedCommand`. The integration owns execution and reports the result.
 
 Run the repository example:
 
@@ -72,9 +75,8 @@ response fixture through the review state machine.
 
 ```rust
 use jagent::{
-    agent_user_prompt, prepare_agent_request, AgentProtocol, AgentRequestSpec,
-    AgentSession, ChatConfig, EnvironmentMeta, Message, ModelOutcome, Provider,
-    Role,
+    AgentDelivery, AgentProtocol, AgentSession, ChatConfig, EnvironmentMeta,
+    ModelOutcome, Provider, SessionTurnSpec,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -86,7 +88,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     session.submit_user(format!(
         "show the current directory; an accidental setting was pasted: password=\"{SECRET}\""
     ))?;
-    let attempt = session.model_request_token().expect("model turn is live");
 
     let environment = EnvironmentMeta {
         cwd: "/workspace/jagent".into(),
@@ -94,14 +95,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         os: "linux".into(),
         git: None,
     };
-    let history = [Message {
-        role: Role::User,
-        text: agent_user_prompt(
-            &session.build_user_prompt_with(protocol),
-            &environment,
-            None,
-        ),
-    }];
+    let spec = SessionTurnSpec::new(protocol, AgentDelivery::Complete)
+        .environment(&environment);
 
     let config = ChatConfig {
         provider: Provider::OpenAiCompatible,
@@ -111,10 +106,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_tokens: 512,
         temperature: Some(0.0),
     };
-    let prepared = prepare_agent_request(
-        &config,
-        AgentRequestSpec::new(&history, protocol),
-    )?;
+    let turn = session.prepare_turn(&config, spec)?;
+    let prepared = &turn.prepared;
+    assert_eq!(turn.prompt_report.included_turns, 1);
 
     assert_eq!(
         prepared.request.url,
@@ -138,7 +132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "usage": {"prompt_tokens": 20, "completion_tokens": 8}
     }"#;
     let response = prepared.parse_response(response_bytes)?;
-    let outcome = session.accept_agent_response_for(&attempt, &response)?;
+    let outcome = session.accept_agent_response_for(&turn.attempt, &response)?;
 
     let ModelOutcome::Proposal {
         id,
@@ -167,11 +161,51 @@ the user role. They are never interpolated into system instructions. Default
 request preparation redacts the outbound `Message`; it does not mutate the
 session transcript or claim to be a complete DLP system.
 
+The session instructions distinguish a question for the user from a final
+answer. NativeTools shows previous commands and messages as labeled, quoted
+values. To retain the original built-in instructions and canonical JSON
+history, use `spec.legacy_prompt()`. Both options keep the replay budget,
+redaction and command review. [Offline comparisons](docs/evaluation.md)
+show why it is worth measuring complete tasks with the model you deploy.
+
+## Long-running tasks
+
+After review, use `session.observation_stream(approved.proposal_id)` to
+ingest terminal bytes as they arrive. A collector buffers less than 8 KiB of
+input, even for an unbounded line. Finish it with a real exit code or a
+typed failure. The 4 KiB sample can preserve a diagnostic that would otherwise
+be lost between the beginning and end of a failed command's output.
+
+The 32 KiB session replay favors the user's current instruction, corrections,
+recent results, the latest failure and one result named in the request.
+Under pressure, a verbose older observation can retain its command and exit
+status with a marker in place of its output. `turn.prompt_report` counts
+these changes separately from `turn.prepared.report`, which covers provider
+preparation and redaction. `session.repetition()` flags repeated commands and
+outcomes for reassessment. Approval, cancellation and turn limits stay with
+the normal state machine.
+
+For a smaller context, `spec.max_replay_bytes(12 * 1024)` sets a strict
+UTF-8 budget for this part of the prompt. If the latest user text and
+current result cannot fit, preparation reports the minimum required size
+and leaves the attempt live. Account for the system prompt, optional
+terminal context, wire encoding and model token limits separately.
+
+Run the [worked example](examples/long_task.rs) and the deterministic
+[retention checks](docs/evaluation.md) locally. The last command checks
+which answer IDs reach the final user message. None requires a model.
+
+```text
+cargo run --locked --example long_task
+cargo run --locked --example eval_context
+cargo run --locked --example eval_decisions -- evidence
+```
+
 ## Streaming
 
-Select streaming declaratively on the same request specification. The prepared
-request creates the matching `AgentStream`, so callers do not re-enter its
-provider or protocol:
+Use `AgentDelivery::Streaming` on a live session. With caller-managed history,
+select streaming as shown below. In both paths the prepared request creates
+the matching `AgentStream`.
 
 ```rust
 # use jagent::{prepare_agent_request, AgentProtocol, AgentRequestSpec, ChatConfig, Message, Provider};
@@ -248,7 +282,7 @@ cargo run --example recovery
 
 ## Native tools
 
-Set `AgentProtocol::NativeTools` on `AgentRequestSpec`.
+Set `AgentProtocol::NativeTools` on `SessionTurnSpec` or `AgentRequestSpec`.
 `prepare_agent_request` selects the matching tool-aware system prompt and
 provider schema, and its prepared response path retains that protocol.
 `AgentResponse` then contains a `ToolResponse`, but the session still converts
@@ -398,7 +432,7 @@ Success is a display/transport invariant, not execution authorization.
 | `agent` | `AgentRequestSpec` and `prepare_agent_request`: protocol-matched prompt/schema, secure history preparation, streaming selection, and a history preparation report. |
 | `capabilities` | Versioned protocol/delivery discovery, bounded wire tokens, and deterministic preference negotiation. |
 | `response` | `AgentResponse` and `AgentStream`: protocol-aware bounded decoding, response metadata, action conversion, and streaming accumulation. |
-| `session` | Pure proposal/review/observation state machine, bounded transcript, turn budget, cancellation, and validated snapshots. |
+| `session` | Live request preparation, proposal review, incremental observations, bounded replay, turn limits, cancellation and validated snapshots. |
 | `prompt` | Fixed system prompts plus untrusted user-role environment and selected-block framing. |
 | `provider` | Provider configuration and the lower-level Anthropic, OpenAI-compatible, and Ollama request/response codecs. |
 | `tools` | Native tool schemas and low-level `ToolResponse` parsing. |
@@ -485,6 +519,8 @@ cargo fmt --all -- --check
 cargo run --locked --example quickstart
 cargo run --locked --example streaming
 cargo run --locked --example recovery
+cargo run --locked --example long_task
+python3 -B -m unittest discover -s examples/evaluation
 cargo check --locked --all-targets --all-features
 cargo test --locked --all-targets --all-features --no-fail-fast
 cargo test --locked --all-features --doc

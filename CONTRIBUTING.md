@@ -20,6 +20,8 @@ cargo fmt --all -- --check
 cargo run --locked --example quickstart
 cargo run --locked --example streaming
 cargo run --locked --example recovery
+cargo run --locked --example long_task
+python3 -B -m unittest discover -s examples/evaluation
 cargo check --locked --all-targets --all-features
 cargo test --locked --all-targets --all-features --no-fail-fast
 cargo test --locked --all-features --doc
@@ -27,6 +29,12 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
 cargo package --locked --allow-dirty
 ```
+
+The all-targets tests include offline checks for context retention. Run
+`cargo run --locked --example eval_context` to see the raw counts and
+`cargo run --locked --example eval_decisions -- evidence` to check answer
+availability in prepared requests. The [local model comparison](docs/evaluation.md)
+is optional. CI checks the adapter using only the Python standard library.
 
 CI also checks and tests the crate with Rust 1.86. If that toolchain is
 installed locally, the equivalent commands are:

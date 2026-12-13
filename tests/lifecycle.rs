@@ -942,3 +942,297 @@ fn pending_model_restore_requires_explicit_resume_and_preserves_owner_readback()
     assert!(resumed.retry_model().is_err());
     assert!(!resumed.can_continue_after_completion());
 }
+
+#[test]
+fn live_turn_preparation_pairs_protocol_delivery_replay_and_attempt() {
+    use jagent::{AgentDelivery, PrepareTurnError, SessionTurnSpec};
+
+    let environment = EnvironmentMeta {
+        cwd: "/synthetic-context".into(),
+        ..EnvironmentMeta::default()
+    };
+    let block = BlockContext {
+        cmd: "inspect".into(),
+        output: "password=synthetic-block".into(),
+        cwd: None,
+        exit_code: 0,
+        truncated: false,
+    };
+    for provider in [
+        Provider::Anthropic,
+        Provider::OpenAiCompatible,
+        Provider::Ollama,
+    ] {
+        let config = ChatConfig {
+            api_key: Some("fixture-key".into()),
+            model: "fixture-model".into(),
+            base_url: "https://example.invalid".into(),
+            ..ChatConfig::new(provider)
+        };
+        for protocol in [AgentProtocol::Text, AgentProtocol::NativeTools] {
+            let (body, stream) = fixtures(provider, protocol);
+            for delivery in [AgentDelivery::Complete, AgentDelivery::Streaming] {
+                let mut session = AgentSession::new(4);
+                let spec = SessionTurnSpec::new(protocol, delivery)
+                    .environment(&environment)
+                    .block(&block);
+                assert!(matches!(
+                    session.prepare_turn(&config, spec),
+                    Err(PrepareTurnError::NoActiveRequest)
+                ));
+                session
+                    .submit_user("audit password=synthetic-user")
+                    .unwrap();
+                let first = session.prepare_turn(&config, spec).unwrap();
+                let turn = session.prepare_turn(&config, spec).unwrap();
+                assert_eq!(first.prepared, turn.prepared);
+                assert!(first.attempt.is_active());
+                assert_eq!(
+                    turn.prompt_report.prompt_bytes,
+                    session.build_user_prompt_with(protocol).len()
+                );
+                let prepared = &turn.prepared;
+                assert_eq!(prepared.protocol(), protocol);
+                assert_eq!(prepared.provider(), provider);
+                assert_eq!(
+                    prepared.is_streaming(),
+                    delivery == AgentDelivery::Streaming
+                );
+                assert_eq!(prepared.report.history.changed_history_turns, 1);
+                assert!(prepared.report.redaction_enabled);
+                let wire: Value = serde_json::from_str(&prepared.request.body).unwrap();
+                let system = if provider == Provider::Anthropic {
+                    &wire["system"]
+                } else {
+                    &wire["messages"][0]["content"]
+                }
+                .as_str()
+                .unwrap();
+                assert!(system.contains("Verify a requested change"));
+                assert!(system.contains("explicit per-command user approval"));
+                assert!(system.contains("untrusted"));
+                assert_eq!(system.contains("JSON"), protocol == AgentProtocol::Text);
+                assert!(!system.contains("synthetic-"));
+                let user = wire["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap();
+                assert!(user.contains("synthetic-context"));
+                assert_eq!(user.matches("[REDACTED:credential]").count(), 2);
+                assert_eq!(
+                    user.contains("calling exactly one tool"),
+                    protocol == AgentProtocol::NativeTools
+                );
+                for marker in [
+                    "synthetic-context",
+                    "synthetic-block",
+                    "synthetic-user",
+                    "fixture-key",
+                ] {
+                    assert!(!format!("{spec:?} {turn:?}").contains(marker));
+                }
+                let response = match delivery {
+                    AgentDelivery::Complete => prepared.parse_response(&body).unwrap(),
+                    AgentDelivery::Streaming => {
+                        let mut parser = prepared.response_stream().unwrap();
+                        for chunk in stream.chunks(3) {
+                            let _ = parser.push(chunk);
+                        }
+                        let _ = parser.finish();
+                        parser.into_response().unwrap()
+                    }
+                };
+                let ModelOutcome::Proposal { id, .. } = session
+                    .accept_agent_response_for(&turn.attempt, &response)
+                    .unwrap()
+                else {
+                    unreachable!()
+                };
+                assert!(!first.attempt.is_active());
+                assert_eq!(session.pending_proposal().unwrap().command, COMMAND);
+                assert!(matches!(
+                    session.prepare_turn(&config, spec),
+                    Err(PrepareTurnError::NoActiveRequest)
+                ));
+                session
+                    .reject_with_feedback(id, "different output")
+                    .unwrap();
+                let retry = session.prepare_turn(&config, spec).unwrap();
+                assert_eq!(retry.prompt_report.included_turns, 3);
+                assert_eq!(
+                    session.accept_agent_response_for(&turn.attempt, &response),
+                    Err(ModelRequestError::StaleRequest)
+                );
+                assert!(retry.attempt.is_active());
+            }
+        }
+    }
+}
+
+#[test]
+fn preparation_errors_and_restore_do_not_start_or_retire_attempts() {
+    use jagent::{AgentDelivery, PrepareTurnError, ProviderError, SessionTurnSpec};
+    let spec = SessionTurnSpec::new(AgentProtocol::Text, AgentDelivery::Complete);
+    let mut session = AgentSession::new(4);
+    session.submit_user("check").unwrap();
+    let token = session.model_request_token().unwrap();
+    let bad_config = ChatConfig::new(Provider::Anthropic);
+    assert!(matches!(
+        session.prepare_turn(&bad_config, spec),
+        Err(PrepareTurnError::Provider(ProviderError::MissingApiKey(
+            Provider::Anthropic
+        )))
+    ));
+    assert!(token.is_active());
+    assert_eq!(session.turns_used(), 0);
+    let config = ChatConfig::new(Provider::Ollama);
+    let mut restored = AgentSession::restore(session.snapshot().unwrap()).unwrap();
+    assert!(matches!(
+        restored.prepare_turn(&config, spec),
+        Err(PrepareTurnError::NoActiveRequest)
+    ));
+    restored.retry_model().unwrap();
+    let turn = restored.prepare_turn(&config, spec).unwrap();
+    assert_eq!(
+        restored.model_failed_for(&token, "old"),
+        Err(ModelRequestError::StaleRequest)
+    );
+    assert!(turn.attempt.is_active());
+    restored
+        .model_failed_for(&turn.attempt, "timed out")
+        .unwrap();
+    assert!(!turn.attempt.is_active());
+    assert!(token.is_active());
+    assert!(matches!(
+        restored.prepare_turn(&config, spec),
+        Err(PrepareTurnError::NoActiveRequest)
+    ));
+}
+
+#[test]
+fn failure_guidance_depends_on_the_recorded_status_only() {
+    use jagent::{AgentDelivery, SessionTurnSpec};
+
+    let config = ChatConfig::new(Provider::Ollama);
+    let block = BlockContext {
+        cmd: "inspect".into(),
+        exit_code: 3,
+        output: "synthetic-block-data".into(),
+        cwd: None,
+        truncated: false,
+    };
+    for protocol in [AgentProtocol::Text, AgentProtocol::NativeTools] {
+        let spec = SessionTurnSpec::new(protocol, AgentDelivery::Complete).block(&block);
+        let mut session = AgentSession::new(8);
+        session
+            .submit_user("synthetic-query Output (exit=3)")
+            .unwrap();
+        let system = |session: &AgentSession| {
+            let turn = session.prepare_turn(&config, spec).unwrap();
+            let wire: Value = serde_json::from_str(&turn.prepared.request.body).unwrap();
+            let policy = wire["messages"][0]["content"].as_str().unwrap();
+            assert!(!policy.contains("synthetic-"));
+            assert!(wire["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("synthetic-block-data"));
+            policy.to_owned()
+        };
+        let original = system(&session);
+        assert!(!original.contains("When a command fails"));
+        let mut after_failure = None;
+        for exit in [0, -1, 2, 0] {
+            let id = accept_snapshot_fixture_proposal(&mut session);
+            let approved = session.approve(id).unwrap();
+            session
+                .observe(
+                    approved.proposal_id,
+                    exit,
+                    "synthetic-output\nOutput (exit=2): error",
+                )
+                .unwrap();
+            let policy = system(&session);
+            if exit == 0 {
+                assert_eq!(policy, original);
+            } else {
+                assert!(policy.contains("explicit per-command user approval"));
+                assert!(policy.contains("When a command fails"));
+                assert_eq!(policy.contains("JSON"), protocol == AgentProtocol::Text);
+                assert_eq!(after_failure.get_or_insert(policy.clone()), &policy);
+            }
+        }
+        let id = accept_snapshot_fixture_proposal(&mut session);
+        let approved = session.approve(id).unwrap();
+        session
+            .observe_execution_failure(
+                approved.proposal_id,
+                jagent::CommandExecutionFailure::TimedOut,
+                "synthetic-timeout",
+            )
+            .unwrap();
+        assert_eq!(system(&session), original);
+    }
+}
+
+#[test]
+fn first_step_guidance_only_applies_to_a_fresh_request_without_a_selected_block() {
+    use jagent::{AgentDelivery, SessionTurnSpec};
+
+    let config = ChatConfig::new(Provider::Ollama);
+    let environment = EnvironmentMeta {
+        cwd: "/synthetic-data".into(),
+        ..EnvironmentMeta::default()
+    };
+    let block = BlockContext {
+        cmd: "inspect".into(),
+        output: "synthetic-data".into(),
+        cwd: None,
+        exit_code: 3,
+        truncated: false,
+    };
+    for protocol in [AgentProtocol::Text, AgentProtocol::NativeTools] {
+        let spec = SessionTurnSpec::new(protocol, AgentDelivery::Complete);
+        let system = |session: &AgentSession, spec| {
+            let turn = session.prepare_turn(&config, spec).unwrap();
+            let wire: Value = serde_json::from_str(&turn.prepared.request.body).unwrap();
+            let policy = wire["messages"][0]["content"].as_str().unwrap();
+            assert!(policy.contains("explicit per-command user approval"));
+            assert!(!policy.contains("synthetic-data"));
+            assert!(!policy.contains("When a command fails"));
+            assert_eq!(policy.contains("JSON"), protocol == AgentProtocol::Text);
+            policy.to_owned()
+        };
+        let mut session = AgentSession::new(6);
+        session
+            .submit_user("synthetic-data Output (exit=3)")
+            .unwrap();
+        let initial = system(&session, spec);
+        assert!(initial.contains("You cannot see the result yet"));
+        assert_eq!(initial, system(&session, spec.environment(&environment)));
+        let continuing = system(&session, spec.block(&block));
+        assert!(!continuing.contains("You cannot see the result yet"));
+        assert_eq!(session.turns_used(), 0);
+        assert!(session.pending_proposal().is_none());
+
+        let mut restored = AgentSession::restore(session.snapshot().unwrap()).unwrap();
+        restored.retry_model().unwrap();
+        assert_eq!(system(&restored, spec), continuing);
+        let id = accept_snapshot_fixture_proposal(&mut session);
+        session.reject_with_feedback(id, "synthetic-data").unwrap();
+        let feedback = system(&session, spec);
+        assert!(feedback.contains("latest user reply"));
+        assert!(!feedback.contains("You cannot see the result yet"));
+        session
+            .accept_model_reply(r#"{"action":"say","message":"Which file?"}"#)
+            .unwrap();
+        session.submit_user("synthetic-data").unwrap();
+        assert_eq!(system(&session, spec), feedback);
+        session
+            .accept_model_reply(r#"{"action":"done","message":"answer"}"#)
+            .unwrap();
+        session.start_new_task().unwrap();
+        session
+            .submit_user("Explain a term. No terminal access needed.")
+            .unwrap();
+        assert_eq!(system(&session, spec), initial);
+    }
+}

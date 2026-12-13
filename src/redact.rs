@@ -282,10 +282,11 @@ fn patterns() -> &'static SecretPatterns {
 /// as decoded fields. Changed sections are encoded again and the composed
 /// prompt is kept within its wire budget. Other text uses the plain patterns.
 pub fn redact_secrets_cow(input: &str) -> Cow<'_, str> {
-    crate::prompt::redact_composed_user_prompt(input).map_or_else(
-        || redact_plain_secrets_cow(input),
-        |(redacted, _, _)| redacted,
-    )
+    crate::prompt::redact_composed_user_prompt(input, crate::session::ActionLayout::Json)
+        .map_or_else(
+            || redact_plain_secrets_cow(input),
+            |(redacted, _, _)| redacted,
+        )
 }
 
 pub(crate) fn redact_plain_secrets_cow(input: &str) -> Cow<'_, str> {

@@ -648,7 +648,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             request.body,
-            r#"{"max_tokens":512,"messages":[{"content":"hello","role":"user"}],"model":"test-model","system":"sys"}"#
+            crate::provider::golden_request_body(
+                r#"{"max_tokens":512,"messages":[{"content":"hello","role":"user"}],"model":"test-model","system":"sys"}"#,
+                r#"{"model":"test-model","max_tokens":512,"messages":[{"role":"user","content":"hello"}],"system":"sys"}"#,
+            )
         );
     }
 
