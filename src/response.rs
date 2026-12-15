@@ -173,7 +173,6 @@ impl AgentStream {
     }
 
     /// Content-free progress for a UI or transport diagnostic.
-    ///
     pub fn progress(&self) -> StreamProgress {
         self.parser.progress()
     }
@@ -181,15 +180,29 @@ impl AgentStream {
     /// Feed the next raw response-body chunk and return the parser's events.
     pub fn push(&mut self, bytes: &[u8]) -> Vec<StreamEvent> {
         let events = self.parser.push(bytes);
-        self.accumulate(&events);
+        self.retain_events(&events);
         events
     }
 
     /// Signal EOF and return the parser's terminal events.
     pub fn finish(&mut self) -> Vec<StreamEvent> {
         let events = self.parser.finish();
-        self.accumulate(&events);
+        self.retain_events(&events);
         events
+    }
+
+    // SessionResponse has no event consumer. Transfer each payload directly
+    // into the accumulator, including events emitted only at transport EOF.
+    pub(crate) fn push_without_events(&mut self, bytes: &[u8]) {
+        for event in self.parser.push(bytes) {
+            self.accumulate(event);
+        }
+    }
+
+    pub(crate) fn finish_without_events(&mut self) {
+        for event in self.parser.finish() {
+            self.accumulate(event);
+        }
     }
 
     /// Convert a successfully completed stream into its protocol-specific
@@ -228,19 +241,28 @@ impl AgentStream {
         }
     }
 
-    fn accumulate(&mut self, events: &[StreamEvent]) {
+    fn retain_events(&mut self, events: &[StreamEvent]) {
         for event in events {
-            match event {
-                StreamEvent::TextDelta(delta) => self.text.push_str(delta),
-                StreamEvent::ReachedTokenLimit => self.reached_token_limit = true,
-                StreamEvent::ToolCall(call) => self.calls.push(call.clone()),
-                StreamEvent::Usage(usage) => self.usage = Some(*usage),
-                StreamEvent::Done => {}
-                StreamEvent::Protocol(message) => {
-                    if self.failure.is_none() {
-                        self.failure = Some(message.clone());
-                    }
-                }
+            // Append borrowed text without allocating a temporary String
+            // for every delta on the public event-returning path.
+            if let StreamEvent::TextDelta(delta) = event {
+                self.text.push_str(delta);
+            } else {
+                self.accumulate(event.clone());
+            }
+        }
+    }
+
+    fn accumulate(&mut self, event: StreamEvent) {
+        match event {
+            StreamEvent::TextDelta(delta) if self.text.is_empty() => self.text = delta,
+            StreamEvent::TextDelta(delta) => self.text.push_str(&delta),
+            StreamEvent::ReachedTokenLimit => self.reached_token_limit = true,
+            StreamEvent::ToolCall(call) => self.calls.push(call),
+            StreamEvent::Usage(usage) => self.usage = Some(usage),
+            StreamEvent::Done => {}
+            StreamEvent::Protocol(message) => {
+                self.failure.get_or_insert(message);
             }
         }
     }
@@ -926,6 +948,68 @@ mod tests {
             .iter()
             .map(|frame| format!("data: {frame}\n\n"))
             .collect()
+    }
+
+    #[test]
+    fn owned_events_reuse_first_text_and_tool_argument_buffers() {
+        let mut stream = AgentStream::new(Provider::Ollama, AgentProtocol::NativeTools);
+        let text = "a".repeat(32 * 1024);
+        let arguments = "b".repeat(crate::tools::MAX_TOOL_ARGUMENTS_BYTES);
+        let text_buffer = text.as_ptr();
+        let argument_buffer = arguments.as_ptr();
+        stream.accumulate(StreamEvent::TextDelta(text));
+        stream.accumulate(StreamEvent::ToolCall(ToolCall {
+            arguments,
+            ..ToolCall::default()
+        }));
+        assert_eq!(stream.text.as_ptr(), text_buffer);
+        assert_eq!(stream.calls[0].arguments.as_ptr(), argument_buffer);
+    }
+
+    #[test]
+    fn silent_stream_matches_display_events_progress_and_response_even_at_eof() {
+        use AgentProtocol::{NativeTools, Text};
+        use Provider::{Anthropic, Ollama, OpenAiCompatible};
+        let tool_at_eof = tool_stream_body().replace("data: [DONE]\n\n", "");
+        let cases = [
+            (OpenAiCompatible, Text, text_stream_body("stop")),
+            (OpenAiCompatible, Text, text_stream_body("model_length")),
+            (OpenAiCompatible, NativeTools, tool_stream_body()),
+            (OpenAiCompatible, NativeTools, tool_at_eof.clone()),
+            (OpenAiCompatible, NativeTools, tool_at_eof + "data: {bad"),
+            (
+                Anthropic,
+                NativeTools,
+                anthropic_tool_stream_body(Some("tool_use")),
+            ),
+            (Anthropic, NativeTools, anthropic_tool_stream_body(None)),
+            (
+                Ollama,
+                Text,
+                r#"{"message":{"content":"编译🙂"},"done":true}"#.into(),
+            ),
+            (
+                Ollama,
+                Text,
+                r#"{"message":{"content":" "},"done":true}"#.into(),
+            ),
+        ];
+        for (provider, protocol, body) in cases {
+            for size in [1, 67, body.len()] {
+                let mut parser = StreamParser::for_agent(provider, protocol);
+                let mut display = AgentStream::new(provider, protocol);
+                let mut silent = AgentStream::new(provider, protocol);
+                for chunk in body.as_bytes().chunks(size) {
+                    assert_eq!(display.push(chunk), parser.push(chunk));
+                    silent.push_without_events(chunk);
+                    assert_eq!(silent.progress(), display.progress());
+                }
+                assert_eq!(display.finish(), parser.finish());
+                silent.finish_without_events();
+                assert_eq!(silent.progress(), display.progress());
+                assert_eq!(silent.into_response(), display.into_response());
+            }
+        }
     }
 
     #[test]

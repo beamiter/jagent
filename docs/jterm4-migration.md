@@ -63,6 +63,13 @@ A provider decoding error from `finish` has already retired the attempt.
 Do not call `model_failed_for` again. The existing direct path remains
 available when you want to display streamed text or inspect a decoded reply.
 
+To enforce an input token limit, switch the preparation call to
+`session.prepare_turn_with_token_budget(&config, spec, limit, count_input)`.
+The host supplies its model-specific counter and reserves output space.
+The returned pair contains the same turn type and the measured input count.
+This option enforces the strict minimum replay even if the caller omitted
+`max_replay_bytes`. Existing `prepare_turn` calls retain their byte policy.
+
 Hosts that already buffer bounded command results can keep
 `observe_execution`. For large logs use `observation_stream` after approval.
 The [long task example](../examples/long_task.rs) covers both session

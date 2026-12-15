@@ -203,6 +203,14 @@ current result cannot fit, preparation reports the minimum required size
 and leaves the attempt live. Account for the system prompt, optional
 terminal context, wire encoding and model token limits separately.
 
+For a model-specific input limit, call
+[`prepare_turn_with_token_budget`](docs/integration-guide.md#fit-a-model-input-budget).
+Give it the available input tokens after reserving output space and a local
+counter that applies the model's chat template to the redacted provider
+body. It measures up to six candidates and returns the first fitting turn
+and its count. The attempt stays live if counting fails or the required
+evidence cannot fit.
+
 Run the [worked example](examples/long_task.rs) and the deterministic
 [retention checks](docs/evaluation.md) locally. The last command checks
 which answer IDs reach the final user message. None requires a model.

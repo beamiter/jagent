@@ -11,7 +11,7 @@ mod receive;
 mod repetition;
 pub use context::{SessionPrompt, SessionPromptReport};
 pub use observation::{ObservationReport, ObservationStream};
-pub use prepare::{PrepareTurnError, PreparedSessionTurn, SessionTurnSpec};
+pub use prepare::{PrepareTurnError, PreparedSessionTurn, SessionTurnSpec, TokenBudgetError};
 pub use receive::{FinishTurnError, ResponseStatus, SessionResponse};
 pub use repetition::Repetition;
 

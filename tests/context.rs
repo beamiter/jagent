@@ -574,6 +574,46 @@ fn explicit_replay_budget_has_an_exact_minimum_and_preserves_a_live_attempt() {
 }
 
 #[test]
+fn oversized_optional_thought_does_not_hide_recent_results_that_fit() {
+    let mut s = AgentSession::new(8);
+    s.submit_user("Compare the two build IDs.").unwrap();
+    let rejected = propose(&mut s, "scan remote");
+    s.reject_with_feedback(rejected, "Use local data only.")
+        .unwrap();
+    result(&mut s, "read first", 0, "build V25");
+    let reply = json!({
+        "action": "run", "thought": "x".repeat(4096), "command": "read second",
+    });
+    let ModelOutcome::Proposal { id, .. } = s.accept_model_reply(&reply.to_string()).unwrap()
+    else {
+        unreachable!()
+    };
+    let approved = s.approve(id).unwrap();
+    s.observe(approved.proposal_id, 0, "build V36").unwrap();
+    for protocol in [AgentProtocol::Text, AgentProtocol::NativeTools] {
+        let (required, minimum) = check_minimum(&s, protocol);
+        assert!(required.contains("Use local data only."));
+        assert!(required.contains("read second"));
+        assert!(required.contains("build V36"));
+
+        let (text, report) = prepare_with_limit(&s, protocol, minimum + 512).unwrap();
+        assert_eq!(report.omitted_turns, 1);
+        assert!(!text.contains("Assistant (thought)"));
+        for entry in [
+            "Compare the two build IDs.",
+            "scan remote",
+            "Use local data only.",
+            "read first",
+            "build V25",
+            "read second",
+            "build V36",
+        ] {
+            assert!(text.contains(entry), "missing {entry}");
+        }
+    }
+}
+
+#[test]
 fn a_small_replay_preserves_the_latest_user_text_and_result_after_restoration() {
     let mut s = AgentSession::new(90);
     s.submit_user("original request").unwrap();

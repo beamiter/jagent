@@ -235,3 +235,137 @@ impl AgentSession {
         }
     }
 }
+
+/// Failure to prepare a session turn within a caller-measured input budget.
+/// No variant consumes the live attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenBudgetError {
+    /// The session, configuration or initial strict replay ceiling was invalid.
+    Prepare(PrepareTurnError),
+    /// The host could not count the input tokens for a candidate.
+    CountUnavailable,
+    /// No measured candidate fit. The smallest count is an observation,
+    /// which other renderings might improve on.
+    Exceeded {
+        /// Maximum input tokens supplied by the host.
+        limit: usize,
+        /// Smallest measured count, including the minimum strict replay.
+        smallest_measured: usize,
+    },
+}
+
+impl fmt::Display for TokenBudgetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Prepare(err) => err.fmt(f),
+            Self::CountUnavailable => f.write_str("input token count unavailable"),
+            Self::Exceeded {
+                limit,
+                smallest_measured,
+            } => write!(
+                f,
+                "smallest measured input was {smallest_measured} tokens, limit is {limit}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TokenBudgetError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Prepare(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl AgentSession {
+    /// Prepare a turn using the host's model-specific token counter. Returns
+    /// the first fitting request and its measured input token count.
+    ///
+    /// Reserve space for the model's reply before passing the input limit.
+    /// The counter receives the final redacted provider JSON body without
+    /// HTTP headers. Apply the target chat template, including instructions,
+    /// tools and generation prefix. Return `None` if counting fails. Treat
+    /// the body as sensitive. The counter must not dispatch a request.
+    ///
+    /// Uses strict [`SessionTurnSpec::max_replay_bytes`] semantics, including
+    /// when no explicit byte ceiling is set. Tries up to six measurements
+    /// with progressively smaller replay ceilings, keeping the selected block
+    /// and environment attached. The last fallback is the minimum strict
+    /// replay. Token counts can vary non-monotonically, so the search neither
+    /// guarantees maximal history nor estimates token counts from byte sizes.
+    /// Only a directly measured candidate can succeed.
+    ///
+    /// ```
+    /// use jagent::{AgentDelivery, AgentProtocol, AgentSession, ChatConfig, Provider, SessionTurnSpec};
+    /// let mut session = AgentSession::new(4);
+    /// session.submit_user("Compare these results")?;
+    /// let config = ChatConfig::new(Provider::Ollama);
+    /// let spec = SessionTurnSpec::new(AgentProtocol::NativeTools, AgentDelivery::Streaming);
+    /// let input_limit = 8192usize.saturating_sub(config.max_tokens as usize);
+    /// // Offline fixture only. Use the model's actual tokenizer in a host.
+    /// let fixture_counter = |body: &str| Some(body.len());
+    /// let (turn, tokens) = session.prepare_turn_with_token_budget(
+    ///     &config, spec, input_limit, fixture_counter,
+    /// )?;
+    /// assert!(tokens <= input_limit);
+    /// assert!(turn.attempt.is_active());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn prepare_turn_with_token_budget(
+        &self,
+        config: &ChatConfig,
+        spec: SessionTurnSpec<'_>,
+        input_limit: usize,
+        mut count_tokens: impl FnMut(&str) -> Option<usize>,
+    ) -> Result<(PreparedSessionTurn, usize), TokenBudgetError> {
+        const MAX_MEASUREMENTS: usize = 6;
+        let mut ceiling = spec
+            .replay_budget
+            .unwrap_or(super::MAX_SESSION_REPLAY_BYTES);
+        let mut smallest_measured = usize::MAX;
+        let mut previous_bytes = usize::MAX;
+        for pass in 1..=MAX_MEASUREMENTS {
+            let turn = match self.prepare_turn(config, spec.max_replay_bytes(ceiling)) {
+                Ok(turn) => turn,
+                // Never raise a caller's ceiling. Only recover from an
+                // undershoot during our own search, and avoid recounting a
+                // minimum-sized request that already failed.
+                Err(PrepareTurnError::ReplayBudgetTooSmall { minimum, .. }) if pass > 1 => {
+                    if minimum >= previous_bytes {
+                        break;
+                    }
+                    self.prepare_turn(config, spec.max_replay_bytes(minimum))
+                        .map_err(TokenBudgetError::Prepare)?
+                }
+                Err(err) => return Err(TokenBudgetError::Prepare(err)),
+            };
+            let tokens = count_tokens(&turn.prepared.request.body)
+                .ok_or(TokenBudgetError::CountUnavailable)?;
+            if tokens <= input_limit {
+                return Ok((turn, tokens));
+            }
+            smallest_measured = smallest_measured.min(tokens);
+            previous_bytes = turn.prompt_report.prompt_bytes;
+            // Scale the actual replay, which may already be far below its
+            // ceiling. After the first probe, ensure progress even when fixed
+            // context dominates. Zero asks the strict planner for its floor.
+            ceiling = if pass >= MAX_MEASUREMENTS - 1 {
+                0
+            } else {
+                let scaled =
+                    (previous_bytes as u128 * input_limit as u128 / tokens as u128) as usize;
+                if pass == 1 {
+                    scaled
+                } else {
+                    scaled.min(previous_bytes * 3 / 4)
+                }
+            };
+        }
+        Err(TokenBudgetError::Exceeded {
+            limit: input_limit,
+            smallest_measured,
+        })
+    }
+}

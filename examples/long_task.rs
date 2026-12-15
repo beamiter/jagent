@@ -19,11 +19,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         git: None,
     };
     let spec = SessionTurnSpec::new(AgentProtocol::Text, AgentDelivery::Complete)
-        .max_replay_bytes(12 * 1024)
         .environment(&environment);
 
     for index in 1..=12 {
-        let turn = session.prepare_turn(&config, spec)?;
+        let turn = session.prepare_turn(&config, spec.max_replay_bytes(12 * 1024))?;
         assert!(turn.prompt_report.prompt_bytes <= 12 * 1024);
         assert!(turn.prepared.report.redaction_enabled);
 
@@ -71,7 +70,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(report.diagnostic_preserved, index == 2);
     }
 
-    let turn = session.prepare_turn(&config, spec)?;
+    // This fixture counts one token per UTF-8 byte of the final JSON.
+    // Replace it with the model's chat template and tokenizer in production.
+    let input_limit = 14_000 - config.max_tokens as usize;
+    let mut measurements = 0;
+    let (turn, tokens) =
+        session.prepare_turn_with_token_budget(&config, spec, input_limit, |body| {
+            measurements += 1;
+            Some(body.len())
+        })?;
+    assert!(tokens <= input_limit);
+    assert!((2..=6).contains(&measurements));
+    assert!(turn.prepared.request.body.contains("check-report 12"));
     assert!(turn.prompt_report.masked_observations > 0);
     assert!(turn
         .prepared
@@ -88,13 +98,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "message":{"role":"assistant","content":"{\"action\":\"done\",\"message\":\"Report 2 shows a missing renderer module at src/lib.rs:11.\"}"},
         "done":true
     }"#;
-    let answer = turn.prepared.parse_response(body)?;
-    let outcome = session.accept_agent_response_for(&turn.attempt, &answer)?;
+    let report = turn.prompt_report;
+    let (_request, mut reply) = turn.into_transport();
+    reply.push(body);
+    let (outcome, _) = reply.finish(&mut session)?;
     assert!(matches!(outcome, ModelOutcome::Completed(_)));
     assert_eq!(session.state(), AgentState::Completed);
     println!(
-        "Reviewed 12 reports. Kept the compiler error and masked {} older outputs in a {}-byte replay.",
-        turn.prompt_report.masked_observations, turn.prompt_report.prompt_bytes
+        "Reviewed 12 reports. Kept the compiler error and masked {} older outputs in a {}-byte replay. Used {tokens}/{input_limit} fixture tokens after {measurements} measurements.",
+        report.masked_observations, report.prompt_bytes
     );
     Ok(())
 }

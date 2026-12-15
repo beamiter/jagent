@@ -174,7 +174,7 @@ impl SessionResponse {
                 }
             }
             Body::Streaming(stream) => {
-                stream.push(chunk);
+                stream.push_without_events(chunk);
             }
             Body::TooLarge => {}
         }
@@ -200,7 +200,7 @@ impl SessionResponse {
                 bytes,
             } => AgentResponse::parse_bytes(provider, protocol, &bytes),
             Body::Streaming(mut stream) => {
-                stream.finish();
+                stream.finish_without_events();
                 stream.into_response()
             }
             Body::TooLarge => Err(ProviderError::ResponseTooLarge {

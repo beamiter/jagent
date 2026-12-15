@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counts escaped sample bytes without serializing the sample. See the
   [session benchmarks](docs/performance.md) for timings. Streamed object
   arguments reuse their serialized buffers.
+- `SessionResponse` takes ownership of the first text delta and tool
+  arguments during streaming. The direct event API continues to return all
+  events to its caller.
 - Updated the locked Serde crates from 1.0.229 to 1.0.230. The library's
   dependency requirements are unchanged.
 - A snapshot with a pending model turn restores to a retryable unknown-result
@@ -32,6 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `AgentSession::prepare_turn_with_token_budget` accepts a model-specific
+  input counter. It measures the final redacted provider body and reduces
+  optional replay history within the caller's byte ceiling. A typed
+  `TokenBudgetError` leaves the attempt available for another preparation.
 - `PreparedSessionTurn::into_transport` returns the HTTP request and a
   bounded `SessionResponse` for either delivery mode. Its checked callbacks
   handle EOF, HTTP or transport failure, stale attempts and retryable
@@ -282,6 +289,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An oversized optional thought no longer blocks earlier command results
+  that still fit the session replay budget.
 - OpenAI-compatible streams classify Mistral `model_length` and `error`
   consistently with complete responses. Streaming checks the total tool
   argument budget after normalizing missing or blank arguments to `{}`.

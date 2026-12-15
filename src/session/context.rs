@@ -445,12 +445,15 @@ impl Window<'_> {
             } else {
                 OutputMode::PreferFull
             };
-            if self.entries[end - 1] == Visibility::Omitted && !self.keep(start..end, mode) {
-                break;
+            if self.entries[end - 1] == Visibility::Omitted {
+                self.keep(start..end, mode);
             }
-            // When only a correction's user text fits, its rejected command
-            // and any thought attached to that command stay out together.
-            if self.entries[start] == Visibility::Omitted {
+            // A thought is optional once its action is present. If the
+            // action itself is missing (including a correction whose card
+            // did not fit), stop before visiting its attached thought.
+            if self.entries[start] == Visibility::Omitted
+                && !matches!(turns[start], Turn::AssistantThought(_))
+            {
                 break;
             }
             end = start;

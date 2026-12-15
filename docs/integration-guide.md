@@ -195,6 +195,10 @@ The host can present that limitation or explicitly choose best-effort replay.
 The ceiling applies before block composition and redaction. Count the
 complete request with the target tokenizer to enforce a model token limit.
 
+A large optional assistant thought can be skipped while retaining the
+associated action and earlier command results that still fit. The replay
+continues to keep approved commands together with their outcomes.
+
 `session.repetition()` compares the latest reviewed commands and retained
 outcomes at a model or turn-limit boundary. It reports the shortest period
 of one through eight proposals repeated at least three times. Changed output,
@@ -204,6 +208,57 @@ samples can hide differences in omitted bytes, and intentional polling can
 also trigger the signal. It never approves, executes, stops or retries work.
 
 ### Inspect the provider request
+
+### Fit a model input budget
+
+Use `prepare_turn_with_token_budget` when the host has a local tokenizer.
+Reserve room for the desired output and any provider overhead outside the
+chat template. The method takes the remaining input allowance and leaves
+`config.max_tokens` unchanged.
+
+```rust
+use jagent::{AgentDelivery, AgentProtocol, AgentSession, ChatConfig,
+             PreparedSessionTurn, SessionTurnSpec, TokenBudgetError};
+
+fn prepare_for_model(
+    session: &AgentSession,
+    config: &ChatConfig,
+    context_window: usize,
+    count_input: impl FnMut(&str) -> Option<usize>,
+) -> Result<(PreparedSessionTurn, usize), TokenBudgetError> {
+    let spec = SessionTurnSpec::new(AgentProtocol::NativeTools, AgentDelivery::Streaming);
+    let limit = context_window.saturating_sub(config.max_tokens as usize);
+    session.prepare_turn_with_token_budget(config, spec, limit, count_input)
+}
+```
+
+The callback gets the final redacted JSON body without the URL or headers.
+Decode the provider fields and count the actual templated input, including
+system instructions, native tool definitions and the assistant generation
+prefix. Keep the body private. Return `None` when a count is unavailable.
+Only send the returned request. Counting itself must perform no dispatch.
+
+The first candidate respects the supplied `max_replay_bytes` or the 32 KiB
+hard ceiling. All candidates require the same minimum evidence as strict
+replay. If the first count is too high, the planner reduces the replay
+budget and measures again, up to six counts in total. Environment and block
+context stay attached and undergo the usual sampling and redaction.
+The final fallback uses the minimum strict replay. Token counts can rise
+when different entries fit. The search returns the first measured fit and
+can miss other combinations that would fit.
+
+| Error | Meaning |
+|---|---|
+| `TokenBudgetError::Prepare` | Session, provider or initial byte-limit validation failed. |
+| `TokenBudgetError::CountUnavailable` | The counter returned `None`. No unmeasured request is returned. |
+| `TokenBudgetError::Exceeded` | All measured inputs exceeded the allowance. `smallest_measured` describes those candidates only. |
+
+Preparation preserves the live attempt and its turn budget. The
+[long task example](../examples/long_task.rs) uses an offline fixture
+counter to demonstrate the search. Actual token accuracy depends on
+matching the deployed model and chat template.
+
+### Compose terminal context
 
 When terminal context is attached to a bounded session prompt, composition
 reserves room for the session and the bounded environment. Within the selected
