@@ -1236,3 +1236,52 @@ fn first_step_guidance_only_applies_to_a_fresh_request_without_a_selected_block(
         assert_eq!(system(&session, spec), initial);
     }
 }
+
+#[test]
+fn session_receiver_handles_fragmented_bodies_without_exposing_partial_actions() {
+    use jagent::{AgentDelivery, ResponseStatus, SessionTurnSpec};
+
+    for provider in [
+        Provider::Anthropic,
+        Provider::OpenAiCompatible,
+        Provider::Ollama,
+    ] {
+        let config = ChatConfig {
+            api_key: Some("fixture-key".into()),
+            ..ChatConfig::new(provider)
+        };
+        for protocol in [AgentProtocol::Text, AgentProtocol::NativeTools] {
+            let (complete, stream) = fixtures(provider, protocol);
+            for (delivery, body, terminal) in [
+                (AgentDelivery::Complete, complete, ResponseStatus::Receiving),
+                (AgentDelivery::Streaming, stream, ResponseStatus::Complete),
+            ] {
+                let mut session = AgentSession::new(2);
+                session.submit_user("print the greeting").unwrap();
+                let turn = session
+                    .prepare_turn(&config, SessionTurnSpec::new(protocol, delivery))
+                    .unwrap();
+                let attempt = turn.attempt.clone();
+                let size = turn.prepared.report.request_body_bytes;
+                let (http, mut receiver) = turn.into_transport();
+                assert_eq!(http.body.len(), size);
+                assert_eq!(receiver.status(), ResponseStatus::Receiving);
+                for chunk in body.chunks(1) {
+                    assert_ne!(receiver.push(chunk), ResponseStatus::Failed);
+                }
+                assert_eq!(receiver.status(), terminal);
+                assert_eq!(
+                    receiver.stream_progress().is_some(),
+                    delivery == AgentDelivery::Streaming
+                );
+                assert!(!format!("{receiver:#?}").contains("你好"));
+                assert!(session.pending_proposal().is_none());
+                assert!(attempt.is_active());
+                let (outcome, _) = receiver.finish(&mut session).unwrap();
+                assert!(matches!(outcome, ModelOutcome::Proposal { .. }));
+                assert_eq!(session.pending_proposal().unwrap().command, COMMAND);
+                assert!(!attempt.is_active());
+            }
+        }
+    }
+}

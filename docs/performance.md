@@ -5,6 +5,36 @@ measure provider generation speed, HTTP latency, terminal rendering, or total
 task completion time. Both implementations preserve the same byte budgets,
 protocol validation, and explicit command-review boundary.
 
+## 2026-12-15 session replay and snapshot accounting
+
+The [session benchmark](../examples/bench_session.rs) compares
+[`8385f46`](https://github.com/beamiter/jagent/commit/8385f462d18de61fca277f139fba9ac71bad8c9d)
+with the updated replay, observation and redaction code. Plain command
+strings avoid a temporary JSON allocation during replay and can be borrowed
+when scanning for secrets. Snapshot accounting measures the observation
+envelope with Serde and counts escaped sample bytes directly. The serialized
+snapshot format is unchanged.
+
+| Steps | Output per step | Baseline full loop | Updated full loop | Time change |
+|---:|---:|---:|---:|---:|
+| 5 | 40 B | 75.673 µs | 79.228 µs | +4.7% |
+| 60 | 40 B | 2.517 ms | 2.446 ms | -2.8% |
+| 240 | 40 B | 16.475 ms | 15.529 ms | -5.7% |
+| 60 | 3,900 B | 5.274 ms | 5.063 ms | -4.0% |
+| 240 | 3,900 B | 22.170 ms | 21.498 ms | -3.0% |
+
+Run `cargo run --locked --release --example bench_session` on each revision.
+The full loop includes simulated approvals and Text request preparation
+through the caller-managed Ollama path at every step. Final prompt byte
+counts agreed in all five workloads. Both binaries used Rust 1.100.1 and
+the same lockfile. Runs were interleaved on one pinned Linux CPU. Each cell
+uses the median of nine processes per build, each reporting a median over
+11 batches after three warmups. The [raw samples](benchmarks/2026-12-15-session-cpu.csv)
+include the run order and separate session maintenance and last-request
+timings. Individual runs varied on the shared host. Small differences may
+reflect contention. This benchmark does not measure the new response receiver
+or model generation.
+
 ## 2026-12-12 long session replay
 
 The [session benchmark](../examples/bench_session.rs) compares

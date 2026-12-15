@@ -22,17 +22,17 @@ AgentSession::submit_user
     │  SessionTurnSpec + optional environment / selected block
     ▼
 AgentSession::prepare_turn ──► attempt identity + replay and request reports
-    │  turn.prepared.request
+    │  turn.into_transport() → HTTP request + matching receiver
     ▼
 integration-owned HTTP transport
     │
-    ├─ complete body ──► prepared.parse_response(...)
-    │
-    └─ chunks ─────────► prepared.response_stream(...)
-                          push → finish → into_response
+    ├─ HTTP or transport failure ──► reply.fail(&mut session, diagnostic)
     │
     ▼
-AgentSession::accept_agent_response_for
+reply.push(chunk) for successful JSON, SSE or NDJSON responses
+    │
+    ▼
+reply.finish(&mut session)
     │
     ├─ Said / Completed ──► render
     │
@@ -160,8 +160,8 @@ sensitive. The report and the debug view exclude text.
 
 When history fits, all entries appear in order. Under pressure the latest
 user input stays whole. Recent command results, the current instruction,
-the latest correction and failure, and one result named by the user get
-priority. A short preceding question and request can give meaning to a reply
+the latest correction and failure, and up to two results named by the user
+get priority. A short preceding question and request can give meaning to a reply
 such as “renderer”. A rejected card may be left out of the replay if needed
 to fit its feedback. Approved commands and their outcomes stay together.
 If the latest result cannot fit, the selection avoids substituting stale
@@ -169,7 +169,12 @@ results. These priorities do not guarantee that every large entry will fit.
 
 The named-result heuristic compares exact words in recent user inputs with
 approved commands. It prefers paths and identifiers and uses the latest
-matching read. Terminal output cannot nominate itself for retention.
+matching read. Two distinct commands can receive priority when the same user
+input names both paths or identifiers. A generic word selects at most one.
+A newer failed read supersedes a previous success for that term. The matcher
+also looks for ASCII filenames directly next to Chinese characters in user
+prose. Command words still need to match in full. Terminal output cannot
+nominate itself for retention.
 Samples over 256 bytes can become `[earlier output omitted]` while the command
 and exit status remain visible. The latest three observations get full
 samples when space permits. A tight budget can still mask the second or
@@ -275,16 +280,50 @@ only the same content-free sizes/counts: it omits the URL, every header name
 and value, and the body. Applications should still treat the value itself as
 sensitive.
 
-If the transport fails before a response can be decoded, record a bounded,
-non-secret diagnostic with `AgentSession::model_failed_for` and the token
-captured for that attempt. A retry can then use
+If the transport fails before decoding, record a bounded, non-secret
+diagnostic with `reply.fail` or, for direct decoding, with
+`AgentSession::model_failed_for` and the token captured for that attempt. A retry can then use
 `can_retry_model` and `retry_model`; do not feed an HTTP error page to a model
 response parser. `SessionError::Protocol` exposes its `ParseError` through the
 standard `Error::source` chain when an integration needs typed diagnostics.
 
+### Receive a session response
+
+After inspecting both reports, split the turn once with
+`let (request, mut reply) = turn.into_transport();`. The transport owns the
+HTTP request. The receiver retains the attempt and decoder, so the callback
+can release request headers and prompt bytes as soon as the transport allows.
+
+Check the HTTP status before calling `reply.push(chunk)`. Complete bodies
+buffer up to 1 MiB before JSON decoding. Streaming bodies use the incremental
+parser with its existing byte and frame limits. For streaming delivery,
+`reply.stream_progress()` returns content-free counters. Check the status
+returned by `push` or read it with `reply.status()`.
+
+| `ResponseStatus` | Transport action |
+|---|---|
+| `Receiving` | Continue reading. At clean EOF call `reply.finish(&mut session)`, even if the final frame lacks a newline. |
+| `Complete` | The stream ended. Call `finish` to validate the action and apply the result. |
+| `Failed` | Stop reading. Call `finish` to record the decoding failure. |
+| `Stale` | Discard the receiver. Its attempt has retired. |
+
+On an HTTP error, timeout or transport interruption, consume the receiver
+with `reply.fail(&mut session, diagnostic)`. Supply only a non-sensitive
+diagnostic suitable for replay. Dropping the receiver alone leaves the
+session unchanged.
+
+A successful `finish` returns `(ModelOutcome, Option<Usage>)`. Display a
+proposal for explicit review. `FinishTurnError::Provider` means the receiver
+already recorded a fixed diagnostic without consuming a turn. A malformed
+action or generation limit consumes a turn and returns a session error under
+`FinishTurnError::Request`. A stale or foreign callback yields
+`FinishTurnError::Request(ModelRequestError::StaleRequest)` and leaves the
+session untouched. Retry remains an explicit host decision.
+
 ### Bind asynchronous callbacks to their request
 
-Store the `ModelRequestToken` alongside the prepared request before starting
+For direct decoding or a UI that needs text deltas, store the
+`ModelRequestToken` alongside the prepared request before starting
 transport. After decoding, use `accept_agent_response_for(&attempt, &response)`;
 on transport or decoding failure, use `model_failed_for(&attempt, diagnostic)`.
 Both verify identity before changing the live session. They return
@@ -333,8 +372,9 @@ before a feature-unified `Value` decoder can reinterpret the enclosing object.
 The ordinary chat parser accepts sparse response metadata and validates explicit
 provider errors, refusals, filtering, pauses, and incomplete Ollama replies
 before returning text. Complete OpenAI-compatible parsers reject streaming
-chunks and responses carrying a non-null `delta`. They report Mistral's
-`error` completion as a provider failure and `model_length` as truncation.
+chunks and responses carrying a non-null `delta`. Both complete and streaming
+OpenAI-compatible decoders report Mistral's `error` completion as a provider
+failure and `model_length` as truncation.
 The native-tool parser accepts sparse completion metadata and validates a call
 against the reported completion state. Agent loops use the prepared high-level
 path for protocol and delivery checks.
@@ -376,7 +416,11 @@ boolean before text is returned.
 OpenAI-compatible agent responses use `tool_calls` for native calls. A non-null
 legacy `function_call` is a protocol error. Each streamed tool-call index
 accepts string fragments or one complete argument object. The same argument
-byte limits apply to both formats. Complete responses accept string,
+byte limits apply to both formats. Streaming checks the aggregate size again
+after normalizing blank arguments to `{}` and before publishing any calls.
+`StreamParser` and `AgentStream` debug output omits partial frames, text and
+arguments. Individual events can still carry sensitive content.
+Complete responses accept string,
 multipart array, null, or absent `message.content`. Anthropic streaming treats a
 non-null top-level `error` on a data frame as a failed response. Anthropic
 and OpenAI-compatible SSE streams also fail a data frame named `event: error`
@@ -455,7 +499,8 @@ cannot consume the original collector's evidence.
 The collector buffers less than 8 KiB of input bytes, excluding allocation
 overhead. Invalid UTF-8 is decoded lossily. A 4 KiB sample keeps the beginning
 and end. For an unsuccessful exit or missing status, a complete diagnostic
-line of up to 1 KiB can also be retained from the omitted middle. The scan
+line of up to 1 KiB can also be retained from the omitted middle or across
+either cut. Streaming defers this scan until output exceeds 4 KiB. The scan
 recognizes common compiler, test and runtime messages and stops within the
 first 4 MiB or after 32,768 lines past the head. It can miss unusual, very
 long or late diagnostics. Apply the same sampling to buffered output by

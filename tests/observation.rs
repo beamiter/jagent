@@ -111,6 +111,32 @@ fn first_complete_middle_diagnostic_is_kept_with_head_and_tail() {
 }
 
 #[test]
+fn diagnostics_crossing_either_sample_cut_are_preserved_once() {
+    let message = format!("error: 类型不匹配🙂 {}", "X".repeat(980));
+    let middle = "m".repeat(5000);
+    // Start just over 1 KiB into the head or end just over 1 KiB before
+    // the tail. An even split of the remaining sample would duplicate
+    // part of the diagnostic in either case.
+    let edge = "a".repeat(1100);
+    for (before, after) in [(&edge, &middle), (&middle, &edge)] {
+        let log = format!("{before}\n{message}\r\n{after}");
+        let (mut s, id) = waiting();
+        s.observe(id, 1, &log).unwrap();
+        let expected = output(&s);
+        assert!(expected.contains(&message));
+        assert_eq!(expected.matches("error:").count(), 1);
+        assert_eq!(expected.matches('X').count(), 980);
+        assert!(expected.starts_with(&before[..1000]));
+        assert!(expected.ends_with(&after[..1000]));
+        for chunk in [1, 97, 2035, 4096, 4097, log.len()] {
+            let (actual, report) = streamed(log.as_bytes(), chunk, 1);
+            assert!(report.diagnostic_preserved);
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
+#[test]
 fn long_or_partial_lines_do_not_displace_the_next_complete_diagnostic() {
     let long = format!("error: {}", "x".repeat(1024 * 1024));
     let prefix = format!("{}\n", "ok ".repeat(1200));

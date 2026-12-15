@@ -56,10 +56,11 @@ use `prepare_agent_request` with `AgentRequestSpec`.
 
 1. Submit user input and select a protocol and delivery mode with
    `SessionTurnSpec`. Optionally attach an environment and a selected block.
-2. Call `session.prepare_turn`. Keep the returned attempt identity, inspect
-   the replay and redaction reports, and send the request with your transport.
-3. Decode the reply with the matching prepared request. Pass it and the
-   attempt identity to `accept_agent_response_for`.
+2. Call `session.prepare_turn`, inspect the replay and redaction reports,
+   then call `turn.into_transport()` to get the HTTP request and its receiver.
+3. Send the request with your transport. After checking the HTTP status, feed
+   response chunks to the receiver. Call `finish` at EOF or `fail` on a
+   transport error. Both callbacks check the originating attempt.
 4. Present each proposal for review. Only an explicit approval yields an
    `ApprovedCommand`. The integration owns execution and reports the result.
 
@@ -119,8 +120,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(prepared.report.history.omitted_history_turns, 0);
     assert!(!prepared.request.body.contains(SECRET));
 
-    // A real integration sends `prepared.request` and supplies the bounded
-    // response bytes. This local fixture keeps the example completely sans-IO.
+    // A real integration sends the request and checks the HTTP status.
+    // This local fixture supplies the response bytes directly.
+    let (_request, mut reply) = turn.into_transport();
     let response_bytes = br#"{
         "choices": [{
             "message": {
@@ -131,8 +133,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }],
         "usage": {"prompt_tokens": 20, "completion_tokens": 8}
     }"#;
-    let response = prepared.parse_response(response_bytes)?;
-    let outcome = session.accept_agent_response_for(&turn.attempt, &response)?;
+    for chunk in response_bytes.chunks(13) {
+        reply.push(chunk);
+    }
+    let (outcome, usage) = reply.finish(&mut session)?;
+    assert_eq!(usage.and_then(|u| u.input_tokens), Some(20));
 
     let ModelOutcome::Proposal {
         id,
@@ -156,6 +161,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+The [same receiver](docs/integration-guide.md#receive-a-session-response)
+handles complete JSON, SSE and NDJSON. It exposes progress without revealing
+partial model output. For a UI that renders text as it arrives, keep using
+`turn.prepared.response_stream()` and `accept_agent_response_for`.
+
 `EnvironmentMeta` and optional `BlockContext` values are JSON-encoded inside
 the user role. They are never interpolated into system instructions. Default
 request preparation redacts the outbound `Message`; it does not mutate the
@@ -177,7 +187,9 @@ typed failure. The 4 KiB sample can preserve a diagnostic that would otherwise
 be lost between the beginning and end of a failed command's output.
 
 The 32 KiB session replay favors the user's current instruction, corrections,
-recent results, the latest failure and one result named in the request.
+recent results and the latest failure. When the user compares two named
+files, it also prioritizes both reads, even for a request like
+`比较old.toml和new.toml的版本`.
 Under pressure, a verbose older observation can retain its command and exit
 status with a marker in place of its output. `turn.prompt_report` counts
 these changes separately from `turn.prepared.report`, which covers provider
@@ -257,9 +269,10 @@ remains the final stream check before session ingestion.
 
 ## Retries and restored sessions
 
-Asynchronous integrations should carry a `ModelRequestToken` with every
-request and return it to `accept_agent_response_for` or `model_failed_for`.
-Tokens distinguish attempts even when the session returns to `AwaitingModel`:
+`SessionResponse` carries the `ModelRequestToken` for each attempt. If you use
+the direct decoding APIs, keep that token with the request and return it to
+`accept_agent_response_for` or `model_failed_for`. Tokens distinguish attempts
+even when the session returns to `AwaitingModel`.
 
 - Success, failure, cancellation, and dropping the originating session retire
   its token. `is_active()` is a cooperative cancellation hint for transport.
@@ -442,7 +455,10 @@ Success is a display/transport invariant, not execution authorization.
 
 Secret-setting redaction is label-aware: quoted password, secret, API-key, and
 token values are removed as complete values even when they contain spaces,
-punctuation, or escaped quote characters. Unquoted labeled values also accept
+punctuation, or escaped quote characters. A missing closing quote at a line
+break or the end of a sample still triggers redaction. Recognized names
+include AWS STS fields and common settings such as `apiKey` and `clientSecret`.
+Unquoted labeled values also accept
 punctuation and backslash-escaped bytes; whitespace, structured-data closers,
 and unescaped shell operators remain value boundaries. Unlabeled opaque
 strings remain untouched to avoid erasing ordinary hashes and identifiers.

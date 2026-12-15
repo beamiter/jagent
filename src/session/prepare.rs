@@ -85,7 +85,8 @@ impl fmt::Debug for SessionTurnSpec<'_> {
     }
 }
 
-/// Keep the attempt with the corresponding request through transport. Use
+/// Use [`Self::into_transport`] for a single receiver that handles both
+/// delivery modes. For direct decoding, keep the attempt with the request and use
 /// [`AgentSession::accept_agent_response_for`] or [`AgentSession::model_failed_for`]
 /// to deliver the result. A repeated preparation does not create another attempt.
 #[derive(Debug)]

@@ -7,10 +7,12 @@
 mod context;
 mod observation;
 mod prepare;
+mod receive;
 mod repetition;
 pub use context::{SessionPrompt, SessionPromptReport};
 pub use observation::{ObservationReport, ObservationStream};
 pub use prepare::{PrepareTurnError, PreparedSessionTurn, SessionTurnSpec};
+pub use receive::{FinishTurnError, ResponseStatus, SessionResponse};
 pub use repetition::Repetition;
 
 use crate::provider::json_string_contents_len;
@@ -132,7 +134,17 @@ struct ActionFrame {
 impl ActionFrame {
     fn append(self, prompt: &mut String, text: &str) {
         prompt.push_str(self.prefix);
-        prompt.push_str(&serde_json::to_string(text).expect("a prompt string serializes to JSON"));
+        // Most commands need only the surrounding quotes. Reuse the same
+        // escape accounting as the replay budget and skip a temporary string.
+        if json_string_contents_len(text) == text.len() {
+            prompt.push('"');
+            prompt.push_str(text);
+            prompt.push('"');
+        } else {
+            prompt.push_str(
+                &serde_json::to_string(text).expect("a prompt string serializes to JSON"),
+            );
+        }
         prompt.push_str(self.suffix);
     }
 
@@ -258,16 +270,21 @@ impl Turn {
     }
 }
 
-struct AssistantReplay {
+// Borrow unescaped strings directly from the replay while keeping serde_json
+// responsible for validation and decoding of all escaped payloads.
+#[derive(Deserialize)]
+struct ReplayPayload<'a>(#[serde(borrow)] Cow<'a, str>);
+
+struct AssistantReplay<'a> {
     range: Range<usize>,
     frame: ActionFrame,
-    payload: String,
+    payload: Cow<'a, str>,
 }
 
 fn replayed_assistant_actions(
     input: &str,
     actions: ActionLayout,
-) -> impl Iterator<Item = AssistantReplay> + '_ {
+) -> impl Iterator<Item = AssistantReplay<'_>> + '_ {
     // The original layout has a shared prefix. Skip large stretches of
     // output without visiting every line. Labels need a line scan and
     // can also appear alongside copied JSON records in terminal data.
@@ -304,7 +321,7 @@ fn replayed_assistant_actions(
         {
             return None;
         }
-        let payload: String = serde_json::from_str(quoted).ok()?;
+        let ReplayPayload(payload) = serde_json::from_str(quoted).ok()?;
         (payload.len() <= frame.limit).then_some(AssistantReplay {
             range: start..start + line.len(),
             frame,
@@ -1427,7 +1444,7 @@ impl AgentSession {
 
     /// Record a normal process exit and bounded output for an approved command.
     /// Successful output uses [`sample_observation`]. On nonzero exit, one
-    /// complete diagnostic line of up to 1 KiB in the omitted middle may also
+    /// complete diagnostic line of up to 1 KiB touching the omitted region may also
     /// be kept, within the same [`MAX_OBSERVATION_BYTES`] limit. For incremental
     /// input use [`Self::observation_stream`].
     pub fn observe(
@@ -2942,7 +2959,27 @@ struct TranscriptBytes {
 
 impl TranscriptBytes {
     fn encoded_turn_len(turn: &Turn) -> usize {
-        crate::json::encoded_len(turn, usize::MAX).expect("transcript turns serialize to JSON")
+        // Verbose observations dominate both insertion and eviction. Let
+        // Serde measure the typed envelope (including the numeric fields
+        // and quotes), then count the escaped sample without serializing it.
+        let envelope;
+        let (frame, content_bytes) = match turn {
+            Turn::Observation {
+                proposal_id,
+                exit_code,
+                output_sample,
+            } => {
+                envelope = Turn::Observation {
+                    proposal_id: *proposal_id,
+                    exit_code: *exit_code,
+                    output_sample: String::new(),
+                };
+                (&envelope, json_string_contents_len(output_sample))
+            }
+            _ => (turn, 0),
+        };
+        crate::json::encoded_len(frame, usize::MAX).expect("transcript turns serialize to JSON")
+            + content_bytes
     }
 
     fn add(&mut self, turn: &Turn) {
@@ -3018,6 +3055,33 @@ pub fn sample_observation(output: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_preserves_serde_escaping_and_borrows_plain_payloads() {
+        let ascii: String = (0..=127).map(char::from).collect();
+        for layout in [ActionLayout::Json, ActionLayout::Labels] {
+            for frame in [layout.run(), layout.say()] {
+                for text in ["cat 配置.toml", "hello 🦀", "a\\b", "\"quoted\"", &ascii] {
+                    let mut rendered = String::new();
+                    frame.append(&mut rendered, text);
+                    let encoded = serde_json::to_string(text).unwrap();
+                    assert_eq!(
+                        rendered,
+                        format!("{}{encoded}{}", frame.prefix, frame.suffix)
+                    );
+                    assert_eq!(rendered.len(), frame.bytes(text));
+                    let record = replayed_assistant_actions(&rendered, layout)
+                        .next()
+                        .unwrap();
+                    assert_eq!(record.payload, text);
+                    assert_eq!(
+                        matches!(record.payload, Cow::Borrowed(_)),
+                        !encoded.contains('\\')
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn activity_covers_every_state_without_proposal_identity() {
@@ -4178,6 +4242,29 @@ mod tests {
                 .unwrap();
         }
         session.submit_user("x".repeat(padding)).unwrap();
+    }
+
+    #[test]
+    fn observation_accounting_matches_the_serialized_snapshot_turn() {
+        let mut sample: String = (0..=127).map(char::from).collect();
+        sample.push_str("路径🙂");
+        for (id, exit_code) in [(1, 0), (10, i32::MIN), (u64::MAX - 2, i32::MAX)] {
+            for output_sample in [
+                String::new(),
+                sample.clone(),
+                "\u{1}".repeat(MAX_OBSERVATION_BYTES),
+            ] {
+                let turn = Turn::Observation {
+                    proposal_id: ProposalId(id),
+                    exit_code,
+                    output_sample,
+                };
+                assert_eq!(
+                    TranscriptBytes::encoded_turn_len(&turn),
+                    serde_json::to_vec(&turn).unwrap().len()
+                );
+            }
+        }
     }
 
     #[test]

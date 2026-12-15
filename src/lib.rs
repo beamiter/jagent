@@ -8,6 +8,8 @@
 //!
 //! - [`AgentSession::prepare_turn`] — prepare a live session attempt with
 //!   bounded replay, optional terminal context and a matching request decoder.
+//! - [`PreparedSessionTurn::into_transport`] — separate the HTTP request from
+//!   a bounded [`SessionResponse`] that checks the attempt when it finishes.
 //! - [`agent`] — the request path for caller-managed histories. It binds
 //!   one action protocol to the matching prompt, provider schema, delivery
 //!   mode, history policy, and response decoder.
@@ -105,12 +107,12 @@ pub use safety::{
 };
 pub use session::{
     AgentActivity, AgentSession, AgentSessionSnapshot, AgentSnapshotError, AgentState,
-    ApprovedCommand, CommandExecutionFailure, CommandExecutionOutcome, ModelOutcome,
-    ModelRequestError, ModelRequestToken, ObservationReport, ObservationStream, ParseError,
-    PendingProposal, PrepareTurnError, PreparedSessionTurn, ProposalId, ProposalStatus, Repetition,
-    SessionError, SessionPrompt, SessionPromptReport, SessionTurnSpec, Turn, MAX_ACTION_JSON_BYTES,
-    MAX_AGENT_SNAPSHOT_JSON_BYTES, MAX_OBSERVATION_BYTES, MAX_SESSION_REPLAY_BYTES,
-    MAX_SESSION_TURNS,
+    ApprovedCommand, CommandExecutionFailure, CommandExecutionOutcome, FinishTurnError,
+    ModelOutcome, ModelRequestError, ModelRequestToken, ObservationReport, ObservationStream,
+    ParseError, PendingProposal, PrepareTurnError, PreparedSessionTurn, ProposalId, ProposalStatus,
+    Repetition, ResponseStatus, SessionError, SessionPrompt, SessionPromptReport, SessionResponse,
+    SessionTurnSpec, Turn, MAX_ACTION_JSON_BYTES, MAX_AGENT_SNAPSHOT_JSON_BYTES,
+    MAX_OBSERVATION_BYTES, MAX_SESSION_REPLAY_BYTES, MAX_SESSION_TURNS,
 };
 pub use stream::{StreamEvent, StreamParser, StreamProgress};
 pub use tools::{AgentProtocol, ToolCall, ToolResponse};

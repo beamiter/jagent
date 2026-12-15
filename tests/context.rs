@@ -282,6 +282,81 @@ fn command_words_from_the_active_request_preserve_one_named_observation() {
 }
 
 #[test]
+fn comparison_keeps_both_named_results_across_compaction_and_restore() {
+    let mut s = AgentSession::new(120);
+    s.submit_user("Report the build ID in previous-release.lock.")
+        .unwrap();
+    result(&mut s, "cat previous-release.lock", 0, "superseded goal");
+    let id = propose(&mut s, "inspect everything");
+    s.reject_with_feedback(id, "Compare `配置/left.toml` and `right.toml` instead.")
+        .unwrap();
+    result(&mut s, "cat right.toml", 0, "outdated version");
+    for (path, version) in [("配置/left.toml", "left V25"), ("right.toml", "right V36")] {
+        result(
+            &mut s,
+            &format!("cat {path}"),
+            0,
+            &format!("{version}\n{}", "x".repeat(1500)),
+        );
+    }
+    let fill = |s: &mut AgentSession| {
+        for i in 0..40 {
+            result(s, &format!("check {i}"), 0, &"\u{1}".repeat(3500));
+        }
+    };
+    fill(&mut s);
+    assert!(s.transcript_truncated());
+    assert!(serde_json::to_vec(s.transcript()).unwrap().len() > MAX_AGENT_SNAPSHOT_JSON_BYTES);
+    let mut restored = restore(&s);
+    restored.retry_model().unwrap();
+    for session in [&s, &restored] {
+        for protocol in [AgentProtocol::Text, AgentProtocol::NativeTools] {
+            let (text, _) = prepare_with_limit(session, protocol, 8192).unwrap();
+            for value in [
+                "cat 配置/left.toml",
+                "left V25",
+                "cat right.toml",
+                "right V36",
+            ] {
+                assert_eq!(
+                    text.matches(value).count(),
+                    1,
+                    "missing or duplicated {value}"
+                );
+            }
+            assert!(!text.contains("superseded goal"));
+            assert!(!text.contains("outdated version"));
+        }
+    }
+
+    // A later failure for one side invalidates that read alone.
+    result(&mut restored, "cat 配置/left.toml", 1, "left missing");
+    fill(&mut restored);
+    let prompt = restore(&restored).build_user_prompt();
+    assert!(prompt.contains("left missing"));
+    assert!(prompt.contains("right V36"));
+    assert!(!prompt.contains("left V25"));
+}
+
+#[test]
+fn comparison_finds_filenames_touching_chinese_prose_but_matches_whole_command_words() {
+    let mut session = AgentSession::new(48);
+    session
+        .submit_user("请比较src/old.toml和new.toml的版本。")
+        .unwrap();
+    result(&mut session, "cat src/old.toml", 0, "first build");
+    result(&mut session, "cat new.toml", 0, "second build");
+    result(&mut session, "cat another/new.toml", 0, "unrelated build");
+    for i in 0..40 {
+        result(&mut session, &format!("scan {i}"), 0, &"x".repeat(3900));
+    }
+    let text = restore(&session).build_user_prompt();
+    assert!(text.contains("first build"));
+    assert!(text.contains("second build"));
+    assert!(!text.contains("unrelated build"));
+}
+
+#[test]
 fn a_newer_read_supersedes_the_pinned_version_of_a_file() {
     let mut session = AgentSession::new(90);
     session

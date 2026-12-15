@@ -54,6 +54,15 @@ retaining the original instructions and canonical JSON replay. Pass
 `turn.prepared.request` to the transport and keep `turn.attempt` for
 callbacks. Preparation never starts a new attempt.
 
+If the UI only needs progress counters during transport, use
+[`turn.into_transport()`](integration-guide.md#receive-a-session-response)
+to move the HTTP request and its matching receiver into the transport layer.
+Route successful bodies through `push` and `finish`, and HTTP or transport
+errors through `fail`. These methods replace manual callback bookkeeping.
+A provider decoding error from `finish` has already retired the attempt.
+Do not call `model_failed_for` again. The existing direct path remains
+available when you want to display streamed text or inspect a decoded reply.
+
 Hosts that already buffer bounded command results can keep
 `observe_execution`. For large logs use `observation_stream` after approval.
 The [long task example](../examples/long_task.rs) covers both session

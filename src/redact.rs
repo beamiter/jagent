@@ -22,17 +22,28 @@ use std::sync::OnceLock;
 
 const PRIVATE_KEY_REPLACEMENT: &str = "[REDACTED:private-key]";
 
+// Share one list between bare, quoted and compound shell settings. Provider
+// names such as OPENAI_API_KEY and AWS_SESSION_TOKEN follow the suffix rules.
+// Explicit compact names cover JSON fields from OAuth and AWS STS responses.
 macro_rules! credential_setting_name {
     () => {
-        r"\b(?:AWS_SESSION_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|SLACK_TOKEN|NPM_TOKEN|HF_TOKEN|HUGGING_FACE_HUB_TOKEN|GOOGLE_API_KEY|STRIPE_SECRET_KEY|AZURE_CLIENT_SECRET|CLOUDFLARE_API_TOKEN|(?:[A-Z][A-Z0-9_]*_)?(?:PASSWORD|PASSWD|CLIENT_SECRET|SECRET_KEY|API_KEY|ACCESS_TOKEN|REFRESH_TOKEN|PRIVATE_TOKEN)|[A-Z][A-Z0-9_]*_(?:SECRET|TOKEN))\b"
+        concat!(
+            r"\b(?:",
+            r"(?:[A-Z][A-Z0-9_]*_)?(?:PASSWORD|PASSWD|CLIENT_SECRET|SECRET_KEY|API_KEY|ACCESS_TOKEN|REFRESH_TOKEN|PRIVATE_TOKEN)|",
+            r"[A-Z][A-Z0-9_]*_(?:SECRET|TOKEN)|",
+            r"AWS_SECRET_ACCESS_KEY|SecretAccessKey|SessionToken|AccessToken|RefreshToken|ClientSecret|ApiKey",
+            r")\b",
+        )
     };
 }
 
 const SHELL_CREDENTIAL_START: &str = concat!(r"(?i)", credential_setting_name!(), "=");
+// A terminal sample can end inside any quoted part of a compound word.
+// Greedy bodies stop at an unescaped quote or the physical line boundary.
 const SHELL_CREDENTIAL_VALUE: &str = concat!(
     r#"\A(?P<head>(?:\\[^\r\n]|\[REDACTED:[a-z0-9-]+\]|[^\s"'\\,;|&<>(){}\[\]]|""|'')*)"#,
-    r#"(?:"(?:\\[^\r\n]|[^"\\\r\n])+"|'[^'\r\n]+')"#,
-    r#"(?P<tail>(?:\\[^\r\n]|\[REDACTED:[a-z0-9-]+\]|[^\s"'\\,;|&<>(){}\[\]]|"(?:\\[^\r\n]|[^"\\\r\n])*"|'[^'\r\n]*')*)"#
+    r#"(?:"(?:\\[^\r\n]|[^"\\\r\n])+(?:"|\\?)|'[^'\r\n]+'?)"#,
+    r#"(?P<tail>(?:\\[^\r\n]|\[REDACTED:[a-z0-9-]+\]|[^\s"'\\,;|&<>(){}\[\]]|"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|\\?)|'[^'\r\n]*'?)*)"#
 );
 
 // Earlier provider rules can redact a segment of a longer framed value.
@@ -127,10 +138,11 @@ fn patterns() -> &'static SecretPatterns {
             ),
             // AWS secret keys are intentionally recognized only when paired
             // with their explicit setting name; the bare 40-character shape
-            // is too generic for command/build output.
+            // is too generic for command/build output. Leave longer settings
+            // for the full-value rule below, so no suffix escapes redaction.
             (
-                "AWS_SECRET_ACCESS_KEY=[REDACTED:aws-secret-key]",
-                r#"(?i)["']?\bAWS_SECRET_ACCESS_KEY\b["']?[ \t]*[=:][ \t]*["']?[A-Za-z0-9/+=]{40}["']?"#,
+                "AWS_SECRET_ACCESS_KEY=[REDACTED:aws-secret-key]${end}",
+                r#"(?i)["']?\bAWS_SECRET_ACCESS_KEY\b["']?[ \t]*[=:][ \t]*(?:"[A-Za-z0-9/+=]{40}"|'[A-Za-z0-9/+=]{40}'|[A-Za-z0-9/+=]{40})(?P<end>[\s,;|&<>(){}\[\]]|\z)"#,
             ),
             // GitHub fine-grained PAT (long form).
             ("[REDACTED:github-pat]", r"\bgithub_pat_[A-Za-z0-9_]{82}\b"),
@@ -193,19 +205,24 @@ fn patterns() -> &'static SecretPatterns {
             (
                 "${prefix}[REDACTED:url-query-secret]",
                 framed_credential!(
-                    r"(?i)(?P<prefix>[?&#](?:access_token|refresh_token|auth_token|api_key|apikey|token|signature|sig|x-amz-signature|x-goog-signature)=)",
+                    r"(?i)(?P<prefix>[?&#](?:access_token|refresh_token|auth_token|api[-_]?key|token|signature|sig|x-amz-signature|x-amz-security-token|x-goog-signature)=)",
                     r"[A-Za-z0-9._~+/%=\-]",
                     "8",
                 ),
             ),
             // An explicit setting can use a quoted JSON, YAML, or shell value.
-            // Match escaped quote pairs as part of the value.
+            // Consume escaped quotes. A sample cut off before the closing
+            // quote still contains sensitive text up to the line boundary.
+            // The greedy body only stops on a closing quote, line end or a
+            // dangling backslash. Consume the latter too.
             (
                 "${name}=[REDACTED:credential]",
                 concat!(
                     r#"(?i)["']?(?P<name>"#,
                     credential_setting_name!(),
-                    r#")["']?[ \t]*[=:][ \t]*(?:"(?:\\.|[^"\\\r\n])+"|'(?:\\.|[^'\\\r\n])+')"#
+                    r#")["']?[ \t]*[=:][ \t]*"#,
+                    r#"(?:"(?:\\[^\r\n]|[^"\\\r\n])+(?:"|\\?)"#,
+                    r#"|'(?:\\[^\r\n]|[^'\\\r\n])+(?:'|\\?))"#,
                 ),
             ),
             // Explicit well-known secret settings catch new provider token
@@ -215,11 +232,11 @@ fn patterns() -> &'static SecretPatterns {
             // the closing quote and a following command as a compound value.
             (
                 "${open}${name}${close}=[REDACTED:credential]",
-                r#"(?i)(?P<open>["']?)(?P<name>\b(?:AWS_SESSION_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|SLACK_TOKEN|NPM_TOKEN|HF_TOKEN|HUGGING_FACE_HUB_TOKEN|GOOGLE_API_KEY|STRIPE_SECRET_KEY|AZURE_CLIENT_SECRET|CLOUDFLARE_API_TOKEN)\b)(?P<close>["']?)[ \t]*[=:][ \t]*(?:\\[^\r\n]|[^\s"'\\,;|&<>(){}\[\]]){16,}"#,
-            ),
-            (
-                "${open}${name}${close}=[REDACTED:credential]",
-                r#"(?i)(?P<open>["']?)(?P<name>\b(?:(?:[A-Z][A-Z0-9_]*_)?(?:PASSWORD|PASSWD|CLIENT_SECRET|SECRET_KEY|API_KEY|ACCESS_TOKEN|REFRESH_TOKEN|PRIVATE_TOKEN)|[A-Z][A-Z0-9_]*_(?:SECRET|TOKEN))\b)(?P<close>["']?)[ \t]*[=:][ \t]*(?:\\[^\r\n]|[^\s"'\\,;|&<>(){}\[\]]){8,}"#,
+                concat!(
+                    r#"(?i)(?P<open>["']?)(?P<name>"#,
+                    credential_setting_name!(),
+                    r#")(?P<close>["']?)[ \t]*[=:][ \t]*(?:\\[^\r\n]|[^\s"'\\,;|&<>(){}\[\]]){8,}"#,
+                ),
             ),
             // A password embedded in URI userinfo. Preserve the scheme and
             // username as useful context, but remove everything between the
@@ -228,7 +245,7 @@ fn patterns() -> &'static SecretPatterns {
             // output or a bare host:port.
             (
                 "${prefix}:[REDACTED:url-password]@",
-                r"(?i)(?P<prefix>\b[a-z][a-z0-9+.\-]*://[^\s:/@]+):[^\s/@]+@",
+                r"(?i)(?P<prefix>\b[a-z][a-z0-9+.\-]*://[^\s:/@]*):[^\s/@]+@",
             ),
             // RFC 6750 bearer credentials that are opaque rather than JWTs.
             // The explicit authentication scheme keeps long hashes and ids in
@@ -494,6 +511,90 @@ mod tests {
         let out = redact_secrets(&format!("AWS_SECRET_ACCESS_KEY='{secret}'"));
         assert_eq!(out, "AWS_SECRET_ACCESS_KEY=[REDACTED:aws-secret-key]");
         assert_eq!(redact_secrets(secret), secret);
+        // An exact-length prefix inside a longer quoted value must not
+        // prevent the general assignment rule from consuming the suffix.
+        assert_eq!(
+            redact_secrets(&format!(
+                r#"AWS_SECRET_ACCESS_KEY="{secret} private tail"; echo ok"#
+            )),
+            "AWS_SECRET_ACCESS_KEY=[REDACTED:credential]; echo ok"
+        );
+        assert_eq!(
+            redact_secrets(&format!(
+                "AWS_SECRET_ACCESS_KEY={secret}-continued; echo ok"
+            )),
+            "AWS_SECRET_ACCESS_KEY=[REDACTED:credential]; echo ok"
+        );
+    }
+
+    #[test]
+    fn redacts_sts_response_fields_and_presigned_session_tokens() {
+        let sts = concat!(
+            r#"{"Credentials":{"AccessKeyId":"ASIAY34FZKBOKMUTVV7A","#,
+            r#""SecretAccessKey":"synthetic+key/for+this+example","#,
+            r#""SessionToken":"synthetic/session+token==","Expiration":"tomorrow"}}"#
+        );
+        let out = redact_secrets_cow(sts);
+        assert!(out.contains("[REDACTED:aws-access-key]"));
+        assert!(out.contains("SecretAccessKey=[REDACTED:credential]"));
+        assert!(out.contains("SessionToken=[REDACTED:credential]"));
+        assert!(out.contains(r#""Expiration":"tomorrow""#));
+        assert!(!out.contains("synthetic"));
+        assert!(matches!(redact_secrets_cow(&out), Cow::Borrowed(_)));
+
+        let url = "https://example.test/?X-Amz-Security-Token=synthetic%2Fsession%3D&size=42";
+        assert_eq!(
+            redact_secrets_cow(url),
+            "https://example.test/?X-Amz-Security-Token=[REDACTED:url-query-secret]&size=42"
+        );
+    }
+
+    #[test]
+    fn setting_labels_cover_configuration_names_without_matching_similar_fields() {
+        for name in [
+            "apiKey",
+            "clientSecret",
+            "accessToken",
+            "refreshToken",
+            "AWS_SECRET_ACCESS_KEY",
+        ] {
+            for value in [
+                r#""synthetic fixture""#,
+                "synthetic/fixture",
+                "opaque' suffix'",
+            ] {
+                let input = format!("{name}={value}; echo ok");
+                let expected = format!("{name}=[REDACTED:credential]; echo ok");
+                assert_eq!(redact_secrets_cow(&input), expected);
+                assert!(matches!(redact_secrets_cow(&expected), Cow::Borrowed(_)));
+            }
+        }
+        for safe in [
+            r#"{"accessTokenExpires":"tomorrow","sessionTokenCount":123456789}"#,
+            "MYAPIKEYHASH=1234567890 token=identifier",
+            "AccessKeyId=unclassified",
+        ] {
+            assert!(matches!(redact_secrets_cow(safe), Cow::Borrowed(_)));
+        }
+    }
+
+    #[test]
+    fn truncated_quoted_credentials_stop_at_the_physical_line_boundary() {
+        for suffix in ["", "\nkeep", "\r\nkeep", "\rkeep"] {
+            for value in [
+                r#""synthetic \"fixture\""#,
+                "'synthetic fixture",
+                "\"示例\\",
+                "piece'cut off",
+                "'first'\"cut off",
+            ] {
+                let input = format!("DB_PASSWORD={value}{suffix}");
+                assert_eq!(
+                    redact_secrets_cow(&input),
+                    format!("DB_PASSWORD=[REDACTED:credential]{suffix}")
+                );
+            }
+        }
     }
 
     #[test]
@@ -571,6 +672,11 @@ mod tests {
             "psql postgres://alice:[REDACTED:url-password]@db.internal:5432/app"
         );
         assert!(!out.contains("p%40ss"));
+
+        assert_eq!(
+            redact_secrets_cow("redis://:synthetic@localhost:6379/0"),
+            "redis://:[REDACTED:url-password]@localhost:6379/0"
+        );
 
         // A URL without a password and ordinary host:port output are not
         // credentials and remain useful to the model.
@@ -751,6 +857,10 @@ mod tests {
         assert_eq!(
             redact_secrets(url),
             "https://storage.example/object?version=3&X-Amz-Signature=[REDACTED:url-query-secret]&download=1"
+        );
+        assert_eq!(
+            redact_secrets("https://app.example/?api-key=fixture%2Fvalue&state=ok"),
+            "https://app.example/?api-key=[REDACTED:url-query-secret]&state=ok"
         );
         let fragment = "https://app.example/#access_token=opaque-token-value-123456&state=ok";
         assert!(redact_secrets(fragment).contains("#access_token=[REDACTED:url-query-secret]"));

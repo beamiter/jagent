@@ -33,7 +33,8 @@ pub struct ObservationReport {
     pub sample_bytes: usize,
     /// Whether output was omitted to meet the sample limit.
     pub elided: bool,
-    /// Whether a complete interior diagnostic line was included on failure.
+    /// Whether a diagnostic line that would have been lost or split was
+    /// retained in full on failure.
     pub diagnostic_preserved: bool,
 }
 
@@ -84,7 +85,6 @@ impl AgentSession {
 impl ObservationStream {
     /// Supply another chunk. The bytes need not end on UTF-8 or line boundaries.
     pub fn push(&mut self, bytes: &[u8]) {
-        self.diagnostic.push(self.input_bytes, bytes);
         self.input_bytes = self.input_bytes.saturating_add(bytes.len() as u64);
         let prefix = bytes.len().min(MAX_OBSERVATION_BYTES - self.head.len());
         self.head.extend_from_slice(&bytes[..prefix]);
@@ -92,6 +92,14 @@ impl ObservationStream {
         if rest.is_empty() {
             return;
         }
+        // No scan is needed until a sample actually overflows. Starting
+        // with the complete head also makes the first line independent
+        // of transport splits, even if it straddles the head cut.
+        if self.tail.is_empty() {
+            self.diagnostic.push(0, &self.head);
+        }
+        self.diagnostic
+            .push(self.input_bytes - rest.len() as u64, rest);
         if rest.len() >= TAIL_WINDOW {
             self.tail.clear();
             self.tail.extend(&rest[rest.len() - TAIL_WINDOW..]);
@@ -119,9 +127,9 @@ impl ObservationStream {
 
     /// Record a normal process exit (`Ok(code)`) or a failure without a
     /// normal status (`Err(failure)`). Invalid UTF-8 is replaced lossily.
-    /// Successful commands use head/tail sampling. For failures a complete
-    /// interior diagnostic may replace part of the ordinary sample. The search
-    /// stops at the first 4 MiB of input or 32,768 lines after the head.
+    /// Successful commands use head/tail sampling. On failure, one complete
+    /// diagnostic line can be kept even if it crosses a sample boundary.
+    /// The search stops at the first 4 MiB or 32,768 lines after the head.
     pub fn finish(
         mut self,
         session: &mut AgentSession,
@@ -162,7 +170,7 @@ impl ObservationStream {
     }
 }
 
-/// Search the otherwise omitted middle only. Keep the first complete, short
+/// Search lines touching the omitted middle. Keep the first complete, short
 /// compiler/test/runtime diagnostic. No untrusted text is treated as a status.
 #[derive(Default)]
 struct Diagnostic {
@@ -172,6 +180,13 @@ struct Diagnostic {
     found_end: Option<u64>,
 }
 
+#[derive(Clone, Copy)]
+struct PreservedLine<'a> {
+    text: &'a str,
+    before: usize,
+    after: usize,
+}
+
 impl Diagnostic {
     fn push(&mut self, offset: u64, bytes: &[u8]) {
         if self.found_end.is_some() || offset >= SCAN_BYTES as u64 || self.lines == SCAN_LINES {
@@ -179,14 +194,18 @@ impl Diagnostic {
         }
         let mut offset = offset;
         let mut bytes = &bytes[..bytes.len().min(SCAN_BYTES - offset as usize)];
-        if offset < HEAD as u64 {
-            let skip = HEAD - offset as usize;
-            if skip > bytes.len() {
-                return;
-            }
-            self.skip_line = bytes[skip - 1] != b'\n';
-            bytes = &bytes[skip..];
-            offset = HEAD as u64;
+        if offset == 0 {
+            // Both callers supply at least one complete sample initially.
+            // Rewind to the first potentially split line, but no further
+            // than a single diagnostic could reach.
+            let prefix = bytes[HEAD - MAX_DIAGNOSTIC_BYTES - 1..HEAD]
+                .iter()
+                .rev()
+                .position(|&b| b == b'\n');
+            self.skip_line = prefix.is_none();
+            let start = HEAD - prefix.unwrap_or(0);
+            bytes = &bytes[start..];
+            offset = start as u64;
         }
         for part in bytes.split_inclusive(|&b| b == b'\n') {
             offset = offset.saturating_add(part.len() as u64);
@@ -196,7 +215,11 @@ impl Diagnostic {
                 self.line.extend_from_slice(line);
             }
             if line.len() != part.len() {
-                if !self.skip_line && std::str::from_utf8(&self.line).is_ok_and(is_diagnostic) {
+                let body_end = offset - 1 - u64::from(self.line.ends_with(b"\r"));
+                if !self.skip_line
+                    && body_end > HEAD as u64
+                    && std::str::from_utf8(&self.line).is_ok_and(is_diagnostic)
+                {
                     self.found_end = Some(offset);
                     return;
                 }
@@ -210,12 +233,18 @@ impl Diagnostic {
         }
     }
 
-    fn middle(&self, total: u64) -> Option<&str> {
-        if total <= MAX_OBSERVATION_BYTES as u64 || self.found_end? > total - TAIL as u64 {
+    fn middle(&self, total: u64) -> Option<PreservedLine<'_>> {
+        let end = self.found_end?;
+        let start = end - 1 - self.line.len() as u64;
+        if total <= MAX_OBSERVATION_BYTES as u64 || start >= total - TAIL as u64 {
             return None;
         }
         let line = std::str::from_utf8(&self.line).ok()?;
-        Some(line.strip_suffix('\r').unwrap_or(line))
+        Some(PreservedLine {
+            text: line.strip_suffix('\r').unwrap_or(line),
+            before: start.min(HEAD as u64) as usize,
+            after: (total - end).min(TAIL as u64) as usize,
+        })
     }
 }
 
@@ -246,16 +275,20 @@ pub(super) fn sample_failure(text: &str) -> String {
     join_sample(text, text, diagnostic.middle(text.len() as u64))
 }
 
-fn join_sample(head: &str, tail: &str, diagnostic: Option<&str>) -> String {
-    let extra = diagnostic.map_or(0, |line| line.len() + ELISION_MARKER.len());
-    let retained = RETAINED - extra;
-    let left = retained / 2;
-    let right = retained - left;
+fn join_sample(head: &str, tail: &str, diagnostic: Option<PreservedLine<'_>>) -> String {
+    let (left, right) = diagnostic.map_or((HEAD, TAIL), |line| {
+        // If the diagnostic crosses either cut, spend the rest of that
+        // side's budget on the other side instead of repeating line bytes.
+        let retained = RETAINED - line.text.len() - ELISION_MARKER.len();
+        let left = (retained / 2).min(line.before);
+        let right = (retained - left).min(line.after);
+        ((retained - right).min(line.before), right)
+    });
     let mut sample = String::with_capacity(MAX_OBSERVATION_BYTES);
     sample.push_str(&head[..floor_char_boundary(head, left)]);
     sample.push_str(ELISION_MARKER);
     if let Some(line) = diagnostic {
-        sample.push_str(line);
+        sample.push_str(line.text);
         sample.push_str(ELISION_MARKER);
     }
     sample.push_str(&tail[ceil_char_boundary(tail, tail.len() - right)..]);

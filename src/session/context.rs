@@ -102,6 +102,24 @@ fn terms(text: &str) -> impl Iterator<Item = &str> {
         .filter(|term| (4..=256).contains(&term.len()) && term.chars().any(char::is_alphanumeric))
 }
 
+// User prose can touch a filename directly, as in “比较a.toml和b.toml”.
+// Keep whole Unicode names first. Only add plausible filenames from mixed
+// words, and never split a command (a partial command path is not a match).
+fn user_terms(text: &str) -> impl Iterator<Item = &str> {
+    let mixed = if text.is_ascii() { "" } else { text };
+    let filenames = terms(mixed)
+        .filter(|word| !word.is_ascii())
+        .flat_map(|word| word.split(|c| matches!(c, '\u{4e00}'..='\u{9fff}')))
+        .filter(|part| {
+            part.len() >= 4
+                && part.is_ascii()
+                && part.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && part.ends_with(|c: char| c.is_ascii_alphanumeric())
+                && part.contains('.')
+        });
+    terms(text).chain(filenames).take(64)
+}
+
 #[derive(Default)]
 struct Mention {
     priority: usize,
@@ -124,7 +142,7 @@ fn user_mentions<'a>(turns: &'a [Turn], anchors: &Anchors) -> BTreeMap<&'a str, 
     {
         let Some(index) = index else { continue };
         if let Turn::User(text) = &turns[index] {
-            for term in terms(text).take(64) {
+            for term in user_terms(text) {
                 mentions.insert(
                     term,
                     Mention {
@@ -138,16 +156,16 @@ fn user_mentions<'a>(turns: &'a [Turn], anchors: &Anchors) -> BTreeMap<&'a str, 
     mentions
 }
 
-// One older result can be more useful than many pages of recent output.
-// Look for exact command words named by the user. Long paths and identifiers
-// outrank generic words. Never use terminal output to choose its own priority.
-fn referenced_result(
+// For comparisons, preserve both sides when the same user input names two
+// paths or identifiers. A generic word can still select one result. Never
+// use terminal output to choose its own priority.
+fn referenced_results(
     turns: &[Turn],
     anchors: &Anchors,
     mut mentions: BTreeMap<&str, Mention>,
-) -> Option<usize> {
+) -> [Option<usize>; 2] {
     if mentions.is_empty() {
-        return None;
+        return [None; 2];
     }
     for (i, turn) in turns
         .iter()
@@ -171,10 +189,10 @@ fn referenced_result(
             }
         }
     }
-    let (_, hit) = mentions
-        .into_iter()
+    let ranked = mentions
+        .iter()
         .filter(|(_, hit)| hit.count > 0)
-        .max_by_key(|(term, hit)| {
+        .map(|(term, hit)| {
             let specific =
                 term.contains(['.', '/', '-', '_']) || term.contains(|c: char| c.is_ascii_digit());
             (
@@ -184,15 +202,30 @@ fn referenced_result(
                 term.len(),
                 hit.latest,
             )
-        })?;
-    let index = hit.latest;
-    // A later failure or pending execution of the same command supersedes
-    // older evidence. Never revive its old successful result.
-    matches!(
-        turns.get(index + 1),
-        Some(Turn::Observation { exit_code: 0, .. })
-    )
-    .then_some(index)
+        });
+    let Some((specific, priority, _, _, first)) = ranked.clone().max() else {
+        return [None; 2];
+    };
+    // A correction that names a replacement must not pin the superseded
+    // original. Two matching terms in one command still count as one result.
+    let second = if specific {
+        ranked
+            .filter(|&(named, source, _, _, i)| named && source == priority && i != first)
+            .max()
+            .map(|(_, _, _, _, i)| i)
+    } else {
+        None
+    };
+    // Rank the latest read before checking status, so a later failure or
+    // pending execution cannot revive an earlier successful read.
+    [Some(first), second].map(|index| {
+        index.filter(|&i| {
+            matches!(
+                turns.get(i + 1),
+                Some(Turn::Observation { exit_code: 0, .. })
+            )
+        })
+    })
 }
 
 fn unit_at(turns: &[Turn], start: usize) -> Range<usize> {
@@ -231,7 +264,7 @@ pub(super) fn eviction_order(turns: &[Turn]) -> impl Iterator<Item = Range<usize
     let mut drop_exchange = exchange.into_iter().flatten();
     let mut drop_reserved = reserved.into_iter().flatten().filter(move |&i| i < last);
     let mut mentions = user_mentions(turns, &anchors);
-    let mut referenced = None;
+    let mut referenced = [None; 2];
     let mut next = 0;
     std::iter::from_fn(move || {
         while next < last {
@@ -242,21 +275,21 @@ pub(super) fn eviction_order(turns: &[Turn]) -> impl Iterator<Item = Range<usize
                 continue;
             }
             // Most compactions evict just one unit. Only rank the whole
-            // history if a candidate for eviction could be the named result.
+            // history if a candidate for eviction could be a named result.
             if !mentions.is_empty()
                 && unit.start >= anchors.instruction.unwrap_or(0)
                 && may_be_referenced(&turns[unit.clone()], &mentions)
             {
-                referenced = referenced_result(turns, &anchors, std::mem::take(&mut mentions))
-                    .filter(|i| *i < last && Some(*i) != anchors.result);
+                referenced = referenced_results(turns, &anchors, std::mem::take(&mut mentions))
+                    .map(|index| index.filter(|i| *i < last && Some(*i) != anchors.result));
             }
-            if index != referenced {
+            if !referenced.contains(&index) {
                 return Some(unit);
             }
         }
         let start = drop_exchange
             .next()
-            .or_else(|| referenced.take())
+            .or_else(|| referenced.iter_mut().rev().find_map(Option::take))
             .or_else(|| drop_reserved.next())?;
         Some(unit_at(turns, start))
     })
@@ -386,8 +419,8 @@ impl Window<'_> {
         if !latest_fits {
             return;
         }
-        let referenced = referenced_result(turns, &anchors, user_mentions(turns, &anchors));
-        for i in [anchors.failure, referenced].into_iter().flatten() {
+        let [first, second] = referenced_results(turns, &anchors, user_mentions(turns, &anchors));
+        for i in [anchors.failure, first, second].into_iter().flatten() {
             if self.entries[i] == Visibility::Omitted {
                 self.keep(i..i + 2, OutputMode::Full);
             }
@@ -461,7 +494,8 @@ impl AgentSession {
     /// Build a session prompt and report exactly which kinds of context were
     /// reduced. When a cycle repeats, include a fixed reminder to reassess.
     /// When space runs out, prefer user input, recent results and the latest
-    /// failed execution.
+    /// failed execution. For comparisons, up to two results can also get
+    /// priority when the same user input names both paths or identifiers.
     /// Older observations can retain their command and exit status with a
     /// marker in place of verbose output. The transcript remains unchanged.
     pub fn build_user_prompt_with_report(&self, protocol: AgentProtocol) -> SessionPrompt {

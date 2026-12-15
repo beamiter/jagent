@@ -10,12 +10,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Long sessions prioritize the current request, review feedback, recent
-  results, the latest failure and one user-referenced result. Truncated
+  results, the latest failure and up to two results named together in user
+  input. The matcher recognizes filenames next to Chinese prose. Truncated
   histories remain chronological and can contain gaps. The same byte limits,
   approval rules and version-1 snapshot format apply.
 - Session replay can replace older verbose output with a marker under
   pressure. Repeated reviewed steps can trigger a reminder to reassess.
-  A failed command's 4 KiB sample can preserve a middle diagnostic line.
+  A failed command's 4 KiB sample can preserve a middle diagnostic line,
+  including one crossing either cut. Streaming skips the diagnostic scan
+  for output that fits the sample.
+- Session replay borrows unescaped action strings during redaction and
+  writes plain quoted values directly to the prompt. Snapshot accounting
+  counts escaped sample bytes without serializing the sample. See the
+  [session benchmarks](docs/performance.md) for timings. Streamed object
+  arguments reuse their serialized buffers.
 - Updated the locked Serde crates from 1.0.229 to 1.0.230. The library's
   dependency requirements are unchanged.
 - A snapshot with a pending model turn restores to a retryable unknown-result
@@ -23,6 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   local reply ingestion. The snapshot retains its original wire version.
 
 ### Added
+
+- `PreparedSessionTurn::into_transport` returns the HTTP request and a
+  bounded `SessionResponse` for either delivery mode. Its checked callbacks
+  handle EOF, HTTP or transport failure, stale attempts and retryable
+  decoding errors. Existing manual decoding APIs remain available.
 
 - `AgentSession::prepare_turn` pairs a live attempt with its session
   instructions, redacted request, response decoder and context report.
@@ -268,6 +281,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operations, and review-smuggling control or invisible characters.
 
 ### Fixed
+
+- OpenAI-compatible streams classify Mistral `model_length` and `error`
+  consistently with complete responses. Streaming checks the total tool
+  argument budget after normalizing missing or blank arguments to `{}`.
+- Debug formatting of both stream accumulators excludes buffered data,
+  assistant text and private tool arguments.
+- Outbound redaction covers AWS STS settings, signed URL session tokens,
+  common camelCase credentials, URI passwords with empty usernames and
+  quoted settings truncated at line or sample boundaries.
 
 - Structured complete chat responses retain usage and the generation-limit
   flag when the provider stops before emitting visible text.

@@ -53,7 +53,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(!prepared.request.body.contains(SECRET));
     assert!(prepared.request.body.contains("[REDACTED:github-token]"));
 
-    // A real integration performs `prepared.request` with its own transport.
+    // Move the HTTP request to the transport. Keep the receiver for its
+    // callback, and feed the body only after checking the HTTP status.
+    let (_request, mut reply) = turn.into_transport();
     // The local fixture below demonstrates bounded response decoding and the
     // explicit review flow without network or process I/O.
     let response_bytes = br#"{
@@ -66,13 +68,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }],
         "usage": {"prompt_tokens": 20, "completion_tokens": 8}
     }"#;
-    let response = prepared.parse_response(response_bytes)?;
-    assert_eq!(
-        response.usage().and_then(|usage| usage.input_tokens),
-        Some(20)
-    );
+    for chunk in response_bytes.chunks(13) {
+        reply.push(chunk);
+    }
+    let (outcome, usage) = reply.finish(&mut session)?;
+    assert_eq!(usage.and_then(|usage| usage.input_tokens), Some(20));
 
-    let outcome = session.accept_agent_response_for(&turn.attempt, &response)?;
     let ModelOutcome::Proposal {
         id,
         command,

@@ -47,8 +47,9 @@
 //! text.
 
 use crate::provider::{
-    validate_assistant_role, validate_ollama_tool_call_placement, validate_openai_response_id,
-    Provider, ProviderError, Usage, MAX_MODEL_TEXT_BYTES,
+    openai_finish_reason_is_limit, validate_assistant_role, validate_ollama_tool_call_placement,
+    validate_openai_response_id, Provider, ProviderError, Usage, MAX_MODEL_TEXT_BYTES,
+    OPENAI_GENERATION_ERROR,
 };
 use crate::text::elide_middle;
 use crate::tools::{
@@ -106,8 +107,9 @@ pub struct StreamProgress {
     pub decoded_frames: usize,
     /// UTF-8 bytes emitted as text deltas, including Anthropic block joins.
     pub text_bytes: usize,
-    /// Tool-argument bytes accepted before completion or failure. Calls remain
-    /// private until completion; this count conveys no execution permission.
+    /// Tool-argument bytes accepted before completion or failure, before
+    /// normalizing blank arguments to `{}`. Calls remain private until
+    /// completion and this count conveys no execution permission.
     pub tool_argument_bytes: usize,
     /// Distinct tool calls opened, including calls later discarded on error.
     pub tool_calls: usize,
@@ -127,11 +129,10 @@ pub enum StreamEvent {
     TextDelta(String),
     /// The provider stopped before a complete response because it exhausted a
     /// generation bound — Anthropic `stop_reason` `"max_tokens"` or
-    /// `"model_context_window_exceeded"`, OpenAI `finish_reason` `"length"`,
-    /// or Ollama `done_reason` `"length"`. Emitted at most once per stream.
-    /// Despite the compatibility name, the Anthropic context-window case is
-    /// included because it is equally unsafe to promote its partial JSON to
-    /// an agent action.
+    /// `"model_context_window_exceeded"`, OpenAI `finish_reason` `"length"`
+    /// or `"model_length"`, or Ollama `done_reason` `"length"`. Emitted at
+    /// most once per stream. This includes context-window exhaustion, which
+    /// can also leave partial JSON that is unsafe to promote to an action.
     ReachedTokenLimit,
     /// A native tool call from a response that finished successfully.
     /// Anthropic's `tool_use` block must first reach `content_block_stop`, and
@@ -222,7 +223,7 @@ struct AnthropicBlockState {
 
 /// Push parser for one streaming chat response body. See the module
 /// documentation for wire formats, bounds, and failure semantics.
-#[derive(Debug)]
+/// Debug output exposes only the provider, optional protocol and progress.
 pub struct StreamParser {
     provider: Provider,
     agent_protocol: Option<AgentProtocol>,
@@ -282,7 +283,16 @@ pub struct StreamParser {
     opened_tool_calls: usize,
 }
 
-#[derive(Debug)]
+impl std::fmt::Debug for StreamParser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamParser")
+            .field("provider", &self.provider)
+            .field("agent_protocol", &self.agent_protocol)
+            .field("progress", &self.progress())
+            .finish_non_exhaustive()
+    }
+}
+
 struct PendingToolCall {
     index: u64,
     ordinal: usize,
@@ -832,7 +842,7 @@ impl StreamParser {
                 match (delta_type, payload) {
                     ("text_delta", Some(text)) => self.deliver_text(text, events),
                     ("input_json_delta", Some(fragment)) if kind == AnthropicBlockKind::ToolUse => {
-                        self.extend_tool_call(index, fragment, false, events)
+                        self.extend_tool_call(index, Cow::Borrowed(fragment), false, events)
                     }
                     // The provider runs server tools. Their argument fragments
                     // follow the same framing and need no local accumulation.
@@ -1151,7 +1161,12 @@ impl StreamParser {
         }
         let finish_reason = match finish_reason {
             Some(Value::String(reason)) => match reason.as_str() {
-                "stop" | "tool_calls" | "length" => Some(reason.as_str()),
+                "stop" | "tool_calls" => Some(reason.as_str()),
+                reason if openai_finish_reason_is_limit(reason) => Some(reason),
+                "error" => {
+                    self.fail(OPENAI_GENERATION_ERROR, events);
+                    return;
+                }
                 "content_filter" => {
                     self.fail(
                         "OpenAI-compatible provider filtered the response before completion",
@@ -1231,7 +1246,7 @@ impl StreamParser {
         }
         self.merge_usage(frame.get("usage"), "prompt_tokens", "completion_tokens");
         self.saw_message_end |= finish_reason.is_some();
-        if finish_reason == Some("length") {
+        if finish_reason.is_some_and(openai_finish_reason_is_limit) {
             self.emit_token_limit(events);
         }
     }
@@ -1454,7 +1469,7 @@ impl StreamParser {
                 return;
             }
         };
-        self.extend_tool_call(index, &arguments, false, events);
+        self.extend_tool_call(index, arguments, false, events);
         if self.phase == Phase::Streaming {
             self.close_tool_call(index);
         }
@@ -1599,7 +1614,7 @@ impl StreamParser {
         if self.phase != Phase::Streaming {
             return;
         }
-        self.extend_tool_call(index, &arguments, object_arguments, events);
+        self.extend_tool_call(index, arguments, object_arguments, events);
     }
 
     fn pending_index(&self, index: u64) -> Option<usize> {
@@ -1672,7 +1687,7 @@ impl StreamParser {
     fn extend_tool_call(
         &mut self,
         index: u64,
-        fragment: &str,
+        fragment: Cow<'_, str>,
         object_arguments: bool,
         events: &mut Vec<StreamEvent>,
     ) {
@@ -1710,7 +1725,11 @@ impl StreamParser {
         }
         self.delivered_tool_bytes = total;
         let pending = &mut self.pending_tools[position];
-        pending.arguments.push_str(fragment);
+        // A serialized argument object already owns the entire buffer.
+        match fragment {
+            Cow::Owned(arguments) if pending.arguments.is_empty() => pending.arguments = arguments,
+            fragment => pending.arguments.push_str(&fragment),
+        }
         pending.arguments_are_object |= object_arguments;
     }
 
@@ -1733,9 +1752,8 @@ impl StreamParser {
     /// only for OpenAI-compatible completion frames, whose protocol has no
     /// per-call terminator. Anthropic calls must close explicitly.
     fn finish_open_tool_calls(&mut self) {
-        for pending in std::mem::take(&mut self.pending_tools) {
-            self.completed_tools.push(pending);
-        }
+        debug_assert!(self.completed_tools.is_empty());
+        self.completed_tools = std::mem::take(&mut self.pending_tools);
     }
 
     /// Emit a text delta, enforcing the cumulative text bound. Empty deltas
@@ -1842,13 +1860,43 @@ impl StreamParser {
             self.phase = Phase::EmptyResponse;
             return;
         }
+        // Missing or blank arguments become an empty JSON object. The
+        // published calls must fit the aggregate budget too, even when
+        // the provider sent no argument bytes for some of them.
+        let mut remaining = MAX_MODEL_TEXT_BYTES;
+        for call in &mut self.completed_tools {
+            let blank = call.arguments.trim().is_empty();
+            let len = if blank {
+                "{}".len()
+            } else {
+                call.arguments.len()
+            };
+            if len > remaining {
+                self.fail(
+                    &format!(
+                        "streamed tool arguments exceed the {MAX_MODEL_TEXT_BYTES} byte limit"
+                    ),
+                    events,
+                );
+                return;
+            }
+            remaining -= len;
+            if blank {
+                call.arguments.clear();
+                call.arguments.push_str("{}");
+            }
+        }
         // Anthropic blocks can close in a different order than they opened.
         // Publish the documented opening order regardless of close order or
         // the numeric indexes chosen by a compatible provider.
         self.completed_tools
             .sort_unstable_by_key(|call| call.ordinal);
         for pending in std::mem::take(&mut self.completed_tools) {
-            events.push(StreamEvent::ToolCall(finished_tool_call(pending)));
+            events.push(StreamEvent::ToolCall(ToolCall {
+                id: pending.id,
+                name: pending.name.unwrap_or_default(),
+                arguments: pending.arguments,
+            }));
         }
         if self.usage.input_tokens.is_some() || self.usage.output_tokens.is_some() {
             events.push(StreamEvent::Usage(self.usage));
@@ -1977,20 +2025,6 @@ fn openai_content_chunk_text(chunk: &Value) -> Result<Option<&str>, &'static str
 /// Anthropic's block index and OpenAI's `tool_calls[].index` both live here.
 fn block_index(frame: &Value) -> Option<u64> {
     frame.get("index").and_then(Value::as_u64)
-}
-
-fn finished_tool_call(pending: PendingToolCall) -> ToolCall {
-    ToolCall {
-        id: pending.id,
-        name: pending.name.unwrap_or_default(),
-        // Normalize "no fragments arrived" to the empty object, so the value
-        // matches what the non-streaming parser reports for `input: {}`.
-        arguments: if pending.arguments.trim().is_empty() {
-            "{}".to_string()
-        } else {
-            pending.arguments
-        },
-    }
 }
 
 #[cfg(test)]
@@ -2302,6 +2336,31 @@ mod tests {
             assert!(parser.finish().is_empty());
             assert_eq!(parser.progress(), progress);
         }
+    }
+
+    #[test]
+    fn stream_debug_omits_partial_frames_and_accumulated_content() {
+        let mut stream = AgentStream::new(Provider::OpenAiCompatible, AgentProtocol::NativeTools);
+        let mut parser = StreamParser::new(Provider::OpenAiCompatible);
+        let frame = openai_line(&json!({
+            "id": "fixture-response",
+            "choices": [{"delta": {
+                "content": "fixture-text",
+                "tool_calls": [{"index": 0, "id": "fixture-call",
+                    "function":{"name":"fixture-tool", "arguments":"fixture-arguments"}}]
+            }, "finish_reason": "tool_calls"}]
+        }));
+        for chunk in [frame.strip_suffix('\n').unwrap(), "\n", "data: [DONE]\n\n"] {
+            let expected = parser.push(chunk.as_bytes());
+            assert_eq!(stream.push(chunk.as_bytes()), expected);
+            for debug in [format!("{parser:?}"), format!("{stream:#?}")] {
+                assert!(!debug.contains("fixture-"));
+                assert!(debug.contains("StreamProgress"));
+                assert!(debug.contains("OpenAiCompatible"));
+            }
+        }
+        assert!(stream.is_complete());
+        assert_eq!(stream.into_response().unwrap().text(), "fixture-text");
     }
 
     #[test]
@@ -3084,6 +3143,54 @@ mod tests {
     }
 
     #[test]
+    fn openai_model_length_matches_complete_truncation_at_sentinel_or_eof() {
+        let provider = Provider::OpenAiCompatible;
+        let usage = json!({"prompt_tokens": 11, "completion_tokens": 5});
+        let draft = r#"{"action":"say","message":"draft"}"#;
+        for protocol in [AgentProtocol::Text, AgentProtocol::NativeTools] {
+            let mut message = json!({"content": draft});
+            if protocol == AgentProtocol::NativeTools {
+                message["tool_calls"] = json!([{"index": 0, "function": {
+                    "name": "say", "arguments": r#"{"message":"#
+                }}]);
+            }
+            let complete = AgentResponse::parse_value(
+                provider,
+                protocol,
+                &json!({"choices": [{"message":message, "finish_reason":"model_length"}],
+                    "usage":usage}),
+            )
+            .unwrap();
+            let frame = openai_line(&json!({"choices": [{"delta":message,
+                "finish_reason":"model_length"}], "usage":usage}));
+            for suffix in ["", "\r\n\r\ndata: [DONE]\r\n\r\n"] {
+                let body = format!("{}{suffix}", frame.trim_end());
+                let mut stream = AgentStream::new(provider, protocol);
+                let mut events = Vec::new();
+                for chunk in body.as_bytes().chunks(1) {
+                    events.extend(stream.push(chunk));
+                }
+                events.extend(stream.finish());
+                assert_eq!(
+                    events,
+                    [
+                        StreamEvent::TextDelta(draft.into()),
+                        StreamEvent::ReachedTokenLimit,
+                        StreamEvent::Usage(complete.usage().unwrap()),
+                        StreamEvent::Done,
+                    ]
+                );
+                let response = stream.into_response().unwrap();
+                assert_eq!(response, complete);
+                assert_eq!(
+                    response.to_action(),
+                    Err(crate::session::ParseError::TruncatedResponse)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn openai_rejects_invalid_finish_metadata_before_emitting_its_payload() {
         let call = json!([{"index": 0, "function": {"name": "say", "arguments": "{\"message\":\"ready\"}"}}]);
         for protocol in [AgentProtocol::Text, AgentProtocol::NativeTools] {
@@ -3097,6 +3204,11 @@ mod tests {
                     json!("unknown-status"),
                     call.clone(),
                     "OpenAI response has an unknown finish_reason",
+                ),
+                (
+                    json!("error"),
+                    call.clone(),
+                    "OpenAI-compatible provider reported a generation error",
                 ),
                 (
                     json!("function_call"),
@@ -5864,6 +5976,48 @@ mod tests {
             .iter()
             .any(|event| matches!(event, StreamEvent::ToolCall(_))));
         assert_eq!(parser.finish(), vec![]);
+    }
+
+    #[test]
+    fn normalized_tool_arguments_fit_the_cumulative_budget_before_publication() {
+        for remaining in [2, 1] {
+            let mut stream =
+                AgentStream::new(Provider::OpenAiCompatible, AgentProtocol::NativeTools);
+            let mut bytes = MAX_MODEL_TEXT_BYTES - remaining;
+            let mut index = 0;
+            while bytes != 0 {
+                let len = bytes.min(MAX_TOOL_ARGUMENTS_BYTES);
+                let arguments = format!(r#"{{"x":"{}"}}"#, "a".repeat(len - r#"{"x":""}"#.len()));
+                let frame = openai_line(&json!({"choices":[{"delta":{"tool_calls":[
+                    {"index":index, "function":{"name":"say","arguments":arguments}}
+                ]}}]}));
+                assert!(stream.push(frame.as_bytes()).is_empty());
+                bytes -= len;
+                index += 1;
+            }
+            let final_call = openai_line(&json!({"choices":[{"delta":{"tool_calls":[
+                {"index":index, "function":{"name":"say","arguments":" "}}
+            ]}, "finish_reason":"tool_calls"}], "usage":{"completion_tokens":5}}));
+            assert!(stream.push(final_call.as_bytes()).is_empty());
+            let events = stream.finish();
+            if remaining == 2 {
+                let result = fold(&events);
+                assert!(result.done);
+                assert_eq!(result.calls.last().unwrap().arguments, "{}");
+                assert_eq!(
+                    result
+                        .calls
+                        .iter()
+                        .map(|call| call.arguments.len())
+                        .sum::<usize>(),
+                    MAX_MODEL_TEXT_BYTES
+                );
+            } else {
+                assert!(matches!(events.as_slice(), [StreamEvent::Protocol(error)]
+                    if error.contains("streamed tool arguments exceed")));
+                assert!(stream.into_response().is_err());
+            }
+        }
     }
 
     #[test]

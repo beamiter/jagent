@@ -1626,9 +1626,10 @@ fn validate_chat_response_status(
     }
 }
 
-const OPENAI_GENERATION_ERROR: &str = "OpenAI-compatible provider reported a generation error";
+pub(crate) const OPENAI_GENERATION_ERROR: &str =
+    "OpenAI-compatible provider reported a generation error";
 
-fn openai_finish_reason_is_limit(reason: &str) -> bool {
+pub(crate) fn openai_finish_reason_is_limit(reason: &str) -> bool {
     // Mistral distinguishes the model context window from the output token limit.
     matches!(reason, "length" | "model_length")
 }

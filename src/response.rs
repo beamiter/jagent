@@ -128,7 +128,7 @@ impl AgentResponse {
 ///
 /// Render text deltas as they arrive, and call [`Self::into_response`] after
 /// observing [`StreamEvent::Done`] to obtain the normalized response.
-#[derive(Debug)]
+/// Debug output omits all model content and raw transport data.
 pub struct AgentStream {
     parser: StreamParser,
     protocol: AgentProtocol,
@@ -137,6 +137,14 @@ pub struct AgentStream {
     reached_token_limit: bool,
     usage: Option<Usage>,
     failure: Option<String>,
+}
+
+impl std::fmt::Debug for AgentStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentStream")
+            .field("parser", &self.parser)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AgentStream {
