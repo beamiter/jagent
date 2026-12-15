@@ -1594,7 +1594,7 @@ pub fn parse_chat_response_full(
     response: &Value,
 ) -> Result<ChatResponse, ProviderError> {
     validate_chat_response_status(provider, response)?;
-    let response = chat_response_parts(provider, response, true)?;
+    let response = chat_response_parts(provider, response, ChatResponseMode::Ordinary)?;
     if !response.reached_token_limit && response.text.trim().is_empty() {
         return Err(ProviderError::EmptyResponse);
     }
@@ -1611,7 +1611,8 @@ fn validate_chat_response_status(
     match provider {
         Provider::Anthropic => validate_anthropic_chat_completion(response),
         Provider::OpenAiCompatible => {
-            let choice = response.pointer("/choices/0").unwrap_or(&Value::Null);
+            let choices = openai_complete_choices(response)?;
+            let choice = choices.first().unwrap_or(&Value::Null);
             reject_openai_stream_chunk(response, choice)?;
             reject_openai_refusal(choice.get("message"))?;
             match choice.get("finish_reason").and_then(Value::as_str) {
@@ -1623,6 +1624,16 @@ fn validate_chat_response_status(
             }
         }
         Provider::Ollama => validate_ollama_chat_completion(response),
+    }
+}
+
+// Sparse chat and tool replies may omit choices. Validate the container
+// before any /choices/0/... pointer can also resolve an object key named "0".
+fn openai_complete_choices(response: &Value) -> Result<&[Value], ProviderError> {
+    match response.get("choices") {
+        None | Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(choices)) => Ok(choices),
+        Some(_) => Err(malformed_response("OpenAI response has no choices array")),
     }
 }
 
@@ -1676,17 +1687,22 @@ pub(crate) fn parse_agent_chat_response(
     provider: Provider,
     response: &Value,
 ) -> Result<ChatResponse, ProviderError> {
-    let response = chat_response_parts(provider, response, false)?;
+    let response = chat_response_parts(provider, response, ChatResponseMode::Agent)?;
     if !response.reached_token_limit && response.text.trim().is_empty() {
         return Err(ProviderError::EmptyResponse);
     }
     Ok(response)
 }
 
+enum ChatResponseMode {
+    Ordinary,
+    Agent,
+}
+
 fn chat_response_parts(
     provider: Provider,
     response: &Value,
-    allow_ollama_generate: bool,
+    mode: ChatResponseMode,
 ) -> Result<ChatResponse, ProviderError> {
     let reached_token_limit = reached_token_limit(provider, response);
     let text = match provider {
@@ -1704,12 +1720,22 @@ fn chat_response_parts(
             .transpose()?
             .unwrap_or_default(),
         Provider::OpenAiCompatible => match response.pointer("/choices/0/message/content") {
+            // A reference or other metadata chunk can carry a text field. Only
+            // explicit text and compatible untyped text may form an action.
+            Some(Value::Array(parts)) if matches!(mode, ChatResponseMode::Agent) => {
+                join_model_text(
+                    parts
+                        .iter()
+                        .filter(|part| part.get("type").is_none_or(|kind| kind == "text"))
+                        .filter_map(|part| part.get("text").and_then(Value::as_str)),
+                )?
+            }
             Some(content) => content_text(content)?.unwrap_or_default(),
             None => String::new(),
         },
         Provider::Ollama => {
             let content = response.pointer("/message/content").and_then(Value::as_str);
-            let content = if allow_ollama_generate {
+            let content = if matches!(mode, ChatResponseMode::Ordinary) {
                 content.or_else(|| response.get("response").and_then(Value::as_str))
             } else {
                 content
@@ -2008,13 +2034,26 @@ pub(crate) fn validate_agent_response_envelope(
 
 fn validate_openai_agent_content_chunks(chunks: &[Value]) -> Result<(), ProviderError> {
     for chunk in chunks {
-        match chunk.get("type").and_then(Value::as_str) {
-            Some("text") if !chunk.get("text").is_some_and(Value::is_string) => {
+        let chunk = chunk.as_object().ok_or_else(|| {
+            malformed_response("OpenAI-compatible content chunk is not an object")
+        })?;
+        let Some(kind) = chunk.get("type") else {
+            // Some compatible providers send untyped text parts.
+            continue;
+        };
+        let kind = kind
+            .as_str()
+            .filter(|kind| !kind.trim().is_empty())
+            .ok_or_else(|| {
+                malformed_response("OpenAI-compatible content chunk has no string type")
+            })?;
+        match kind {
+            "text" if !chunk.get("text").is_some_and(Value::is_string) => {
                 return Err(malformed_response(
                     "OpenAI-compatible text chunk has no string text",
                 ));
             }
-            Some("thinking")
+            "thinking"
                 if !chunk.get("thinking").is_some_and(Value::is_array)
                     || chunk
                         .get("closed")
@@ -2024,7 +2063,7 @@ fn validate_openai_agent_content_chunks(chunks: &[Value]) -> Result<(), Provider
                     "OpenAI-compatible thinking chunk is malformed",
                 ));
             }
-            // Untyped and provider-specific parts retain their existing handling.
+            // Provider-specific metadata can accompany a valid response.
             _ => {}
         }
     }
@@ -2100,31 +2139,38 @@ pub(crate) fn validate_tool_response_completion(
             }
         }
         Provider::OpenAiCompatible => {
-            let choice = response.pointer("/choices/0").unwrap_or(&Value::Null);
+            let choices = openai_complete_choices(response)?;
+            let choice = choices.first().unwrap_or(&Value::Null);
             reject_openai_stream_chunk(response, choice)?;
-            if let Some(Value::Array(choices)) = response.get("choices") {
-                if choices.len() > 1 {
-                    return Err(malformed_response(
-                        "OpenAI tool response contains more than one choice",
-                    ));
-                }
-                if let Some(choice) = choices.first().and_then(Value::as_object) {
-                    if choice
-                        .get("index")
-                        .is_some_and(|index| !index.is_null() && index.as_u64() != Some(0))
-                    {
-                        return Err(malformed_response(
-                            "OpenAI tool response choice index is not zero",
-                        ));
-                    }
-                }
+            if choices.len() > 1 {
+                return Err(malformed_response(
+                    "OpenAI tool response contains more than one choice",
+                ));
             }
-            reject_openai_refusal(choice.get("message"))?;
-            let has_tool_calls = response
-                .pointer("/choices/0/message/tool_calls")
+            if choice
+                .get("index")
+                .is_some_and(|index| !index.is_null() && index.as_u64() != Some(0))
+            {
+                return Err(malformed_response(
+                    "OpenAI tool response choice index is not zero",
+                ));
+            }
+            let message = choice.get("message");
+            reject_openai_refusal(message)?;
+            let has_tool_calls = message
+                .and_then(|message| message.get("tool_calls"))
                 .and_then(Value::as_array)
                 .is_some_and(|calls| !calls.is_empty());
-            match response.pointer("/choices/0/finish_reason") {
+            if has_tool_calls
+                && message
+                    .and_then(|message| message.get("function_call"))
+                    .is_some_and(|call| !call.is_null())
+            {
+                return Err(malformed_response(
+                    "OpenAI tool calls conflict with legacy function_call",
+                ));
+            }
+            match choice.get("finish_reason") {
                 None | Some(Value::Null) => Ok(()),
                 Some(Value::String(reason)) if reason == "stop" && !has_tool_calls => Ok(()),
                 Some(Value::String(reason)) if reason == "stop" => Err(malformed_response(
@@ -3686,6 +3732,50 @@ mod tests {
     }
 
     #[test]
+    fn complete_openai_parsers_require_array_choices_when_present() {
+        let provider = Provider::OpenAiCompatible;
+        let mut response = openai_completion_with_content_parts(
+            AgentProtocol::NativeTools,
+            vec![json!({"type":"text","text":"preview"})],
+        );
+        let choice = response["choices"][0].take();
+        // A JSON pointer ending in /0 also resolves an object member named "0".
+        response["choices"] = json!({"0":choice, "1":choice});
+        let body = response.to_string();
+        let error = malformed_response("OpenAI response has no choices array");
+        assert_eq!(
+            parse_chat_response_full_bytes(provider, body.as_bytes()),
+            Err(error.clone())
+        );
+        assert_eq!(
+            crate::tools::parse_tool_response_bytes(provider, body.as_bytes()),
+            Err(error)
+        );
+    }
+
+    #[test]
+    fn complete_openai_native_calls_reject_conflicting_legacy_calls() {
+        let provider = Provider::OpenAiCompatible;
+        let mut response = openai_completion_with_content_parts(AgentProtocol::NativeTools, vec![]);
+        for reason in [json!("tool_calls"), Value::Null] {
+            response["choices"][0]["finish_reason"] = reason;
+            response["choices"][0]["message"]["function_call"] = Value::Null;
+            assert!(crate::tools::parse_tool_response(provider, &response)
+                .unwrap()
+                .to_action()
+                .is_ok());
+            response["choices"][0]["message"]["function_call"] =
+                json!({"name":"say","arguments":r#"{"message":"legacy"}"#});
+            assert_eq!(
+                crate::tools::parse_tool_response_bytes(provider, response.to_string().as_bytes()),
+                Err(malformed_response(
+                    "OpenAI tool calls conflict with legacy function_call"
+                ))
+            );
+        }
+    }
+
+    #[test]
     fn complete_openai_compatible_generation_error_is_terminal() {
         let provider = Provider::OpenAiCompatible;
         let text = r#"{"action":"say","message":"fixture draft"}"#;
@@ -3792,6 +3882,22 @@ mod tests {
         for protocol in [AgentProtocol::Text, AgentProtocol::NativeTools] {
             for (chunk, diagnostic) in [
                 (
+                    json!("invalid"),
+                    "OpenAI-compatible content chunk is not an object",
+                ),
+                (
+                    json!({"type":null}),
+                    "OpenAI-compatible content chunk has no string type",
+                ),
+                (
+                    json!({"type":42}),
+                    "OpenAI-compatible content chunk has no string type",
+                ),
+                (
+                    json!({"type":"  "}),
+                    "OpenAI-compatible content chunk has no string type",
+                ),
+                (
                     json!({"type":"text"}),
                     "OpenAI-compatible text chunk has no string text",
                 ),
@@ -3844,6 +3950,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn complete_openai_text_agent_ignores_actions_in_reference_metadata() {
+        let provider = Provider::OpenAiCompatible;
+        let protocol = AgentProtocol::Text;
+        let metadata = r#"{"action":"say","message":"metadata"}"#;
+        let reference = json!({"type":"reference", "reference_ids":[1], "text":metadata});
+        let only_reference =
+            openai_completion_with_content_parts(protocol, vec![reference.clone()]);
+        assert_eq!(
+            crate::AgentResponse::parse_value(provider, protocol, &only_reference),
+            Err(ProviderError::EmptyResponse)
+        );
+        // Preserve the ordinary chat extractor's support for provider-specific text.
+        assert_eq!(
+            parse_chat_response(provider, &only_reference).unwrap(),
+            metadata
+        );
+
+        let action = r#"{"action":"say","message":"ready"}"#;
+        let parts = vec![reference, json!({"type":"text", "text":action})];
+        let frame = json!({"choices":[{"delta":{"content":parts},"finish_reason":"stop"}]});
+        let mut stream = crate::AgentStream::new(provider, protocol);
+        stream.push(format!("data: {frame}\n\ndata: [DONE]\n\n").as_bytes());
+        let complete = openai_completion_with_content_parts(protocol, parts);
+        let agent =
+            crate::AgentResponse::parse_bytes(provider, protocol, complete.to_string().as_bytes())
+                .unwrap();
+        assert_eq!(agent.text(), action);
+        assert_eq!(agent, stream.into_response().unwrap());
+        assert_eq!(
+            agent.to_action(),
+            Ok(crate::session::ParsedAction::Say {
+                thought: None,
+                message: "ready".into(),
+            })
+        );
     }
 
     #[test]

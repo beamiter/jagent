@@ -57,6 +57,26 @@ impl From<ModelRequestError> for FinishTurnError {
     }
 }
 
+/// Content-free accounting for one matching model callback. Counts come
+/// from the provider and can be missing even after successful generation.
+/// Never use these values as authorization or a billing guarantee.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SessionResponseReport {
+    /// Bytes passed to the receiver while it was accepting input, including
+    /// a final chunk that exceeded the limit. Saturates at `usize::MAX`.
+    pub received_bytes: usize,
+    /// Final incremental counters after EOF, including parser failures.
+    /// Absent for complete JSON delivery.
+    pub stream_progress: Option<StreamProgress>,
+    /// Provider counts from a valid envelope, even if action validation failed.
+    pub usage: Option<Usage>,
+    /// A valid envelope reported that generation reached a limit.
+    pub reached_token_limit: bool,
+    /// Whether the session consumed one of its model turns.
+    pub turn_consumed: bool,
+}
+
 enum Body {
     Complete {
         provider: Provider,
@@ -78,11 +98,13 @@ enum Body {
 pub struct SessionResponse {
     attempt: ModelRequestToken,
     body: Body,
+    received_bytes: usize,
 }
 
 impl fmt::Debug for SessionResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SessionResponse")
+            .field("received_bytes", &self.received_bytes)
             .field("status", &self.status())
             .field("stream_progress", &self.stream_progress())
             .finish_non_exhaustive()
@@ -130,6 +152,7 @@ impl PreparedSessionTurn {
             prepared.request,
             SessionResponse {
                 attempt: self.attempt,
+                received_bytes: 0,
                 body,
             },
         )
@@ -150,6 +173,13 @@ impl SessionResponse {
         }
     }
 
+    /// Total chunk bytes supplied while receiving, in either delivery mode.
+    /// Includes the entire last chunk even if the parser stopped partway
+    /// through it. Input after a terminal status is ignored.
+    pub fn received_bytes(&self) -> usize {
+        self.received_bytes
+    }
+
     /// Content-free parser counters for streaming delivery.
     pub fn stream_progress(&self) -> Option<StreamProgress> {
         match &self.body {
@@ -162,9 +192,11 @@ impl SessionResponse {
     /// [`MAX_RESPONSE_JSON_BYTES`] bytes. Streaming responses use the incremental
     /// [`AgentStream`] limits. Terminal and retired receivers ignore further input.
     pub fn push(&mut self, chunk: &[u8]) -> ResponseStatus {
-        if !self.attempt.is_active() {
-            return ResponseStatus::Stale;
+        let status = self.status();
+        if status != ResponseStatus::Receiving {
+            return status;
         }
+        self.received_bytes = self.received_bytes.saturating_add(chunk.len());
         match &mut self.body {
             Body::Complete { bytes, .. } => {
                 if chunk.len() > MAX_RESPONSE_JSON_BYTES - bytes.len() {
@@ -192,7 +224,48 @@ impl SessionResponse {
         self,
         session: &mut AgentSession,
     ) -> Result<(ModelOutcome, Option<Usage>), FinishTurnError> {
+        let (result, report) = self.finish_with_report(session);
+        result.map(|outcome| (outcome, report.usage))
+    }
+
+    /// Finish exactly once, separating the action result from accounting.
+    /// This has the same transitions as [`Self::finish`]. Check the result
+    /// before displaying a proposal or treating a task as complete.
+    ///
+    /// A valid response may consume tokens but fail action validation.
+    /// Record the report before propagating such an error. Malformed
+    /// envelopes supply no usage. A stale or foreign callback returns an
+    /// empty report and never charges the current session.
+    ///
+    /// ```
+    /// # use jagent::{AgentSession, SessionResponse, FinishTurnError, ModelOutcome};
+    /// # fn deliver(reply: SessionResponse, session: &mut AgentSession)
+    /// #     -> Result<ModelOutcome, FinishTurnError> {
+    /// let (result, report) = reply.finish_with_report(session);
+    /// if let Some(usage) = report.usage {
+    ///     // Record the reported counts even on a generation limit.
+    ///     let _counts = (usage.input_tokens, usage.output_tokens);
+    /// }
+    /// let outcome = result?;
+    /// # Ok(outcome)
+    /// # }
+    /// ```
+    pub fn finish_with_report(
+        self,
+        session: &mut AgentSession,
+    ) -> (Result<ModelOutcome, FinishTurnError>, SessionResponseReport) {
+        let mut report = SessionResponseReport::default();
+        let result = self.apply_response(session, &mut report);
+        (result, report)
+    }
+
+    fn apply_response(
+        self,
+        session: &mut AgentSession,
+        report: &mut SessionResponseReport,
+    ) -> Result<ModelOutcome, FinishTurnError> {
         session.expect_model_request(&self.attempt)?;
+        report.received_bytes = self.received_bytes;
         let result = match self.body {
             Body::Complete {
                 provider,
@@ -201,6 +274,7 @@ impl SessionResponse {
             } => AgentResponse::parse_bytes(provider, protocol, &bytes),
             Body::Streaming(mut stream) => {
                 stream.finish_without_events();
+                report.stream_progress = Some(stream.progress());
                 stream.into_response()
             }
             Body::TooLarge => Err(ProviderError::ResponseTooLarge {
@@ -209,8 +283,12 @@ impl SessionResponse {
         };
         match result {
             Ok(response) => {
-                let outcome = session.accept_agent_response_for(&self.attempt, &response)?;
-                Ok((outcome, response.usage()))
+                report.usage = response.usage();
+                report.reached_token_limit = response.reached_token_limit();
+                let before = session.turns_used();
+                let outcome = session.accept_agent_response_for(&self.attempt, &response);
+                report.turn_consumed = session.turns_used() > before;
+                outcome.map_err(Into::into)
             }
             Err(err) => {
                 session

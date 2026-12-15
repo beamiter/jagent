@@ -798,7 +798,10 @@ impl StreamParser {
                     };
                     if self.anthropic_last_text_block.replace(index).is_some() {
                         // parse_chat_response_full joins multiple text blocks
-                        // with "\n"; mirror it so accumulation matches.
+                        // with "\n". Budget both before emitting the separator.
+                        if !self.check_text_budget(text.len() + 1, events) {
+                            return;
+                        }
                         self.deliver_text("\n", events);
                     }
                     self.deliver_text(text, events);
@@ -1225,6 +1228,14 @@ impl StreamParser {
             self.fail(message, events);
             return;
         }
+        // Tool fragments stay private, but a text delta goes straight to
+        // the UI. Validate every fragment before publishing sibling text.
+        for (position, entry) in tool_entries.iter().enumerate() {
+            self.accumulate_openai_tool_call(entry, &tool_entries[..position], events);
+            if self.phase != Phase::Streaming {
+                return;
+            }
+        }
         match delta.and_then(|delta| delta.get("content")) {
             Some(Value::String(text)) => self.deliver_text(text, events),
             Some(Value::Array(chunks)) => {
@@ -1235,12 +1246,6 @@ impl StreamParser {
             Some(Value::Null) | None => {}
             Some(_) => {
                 self.fail("delta content is not a string", events);
-                return;
-            }
-        }
-        for (position, entry) in tool_entries.iter().enumerate() {
-            self.accumulate_openai_tool_call(entry, &tool_entries[..position], events);
-            if self.phase != Phase::Streaming {
                 return;
             }
         }
@@ -1258,12 +1263,10 @@ impl StreamParser {
     ) -> bool {
         // Validate all entries and their combined text length before emitting
         // any part of the frame. Thinking and other non-text chunks stay opaque.
-        let total = chunks
-            .iter()
-            .try_fold(self.delivered_text_bytes, |total, chunk| {
-                openai_content_chunk_text(chunk)
-                    .map(|text| total.saturating_add(text.map_or(0, str::len)))
-            });
+        let total = chunks.iter().try_fold(0usize, |total, chunk| {
+            openai_content_chunk_text(chunk)
+                .map(|text| total.saturating_add(text.map_or(0, str::len)))
+        });
         let total = match total {
             Ok(total) => total,
             Err(message) => {
@@ -1271,11 +1274,7 @@ impl StreamParser {
                 return false;
             }
         };
-        if total > MAX_MODEL_TEXT_BYTES {
-            self.fail(
-                &format!("streamed text exceeds the {MAX_MODEL_TEXT_BYTES} byte limit"),
-                events,
-            );
+        if !self.check_text_budget(total, events) {
             return false;
         }
         for chunk in chunks {
@@ -1355,14 +1354,14 @@ impl StreamParser {
             self.fail(reason, events);
             return;
         }
-        match message.and_then(|message| message.get("content")) {
-            Some(Value::String(text)) => self.deliver_text(text, events),
-            Some(Value::Null) | None => {}
+        let text = match message.and_then(|message| message.get("content")) {
+            Some(Value::String(text)) => text.as_str(),
+            Some(Value::Null) | None => "",
             Some(_) => {
                 self.fail("message content is not a string", events);
                 return;
             }
-        }
+        };
         match message.and_then(|message| message.get("tool_calls")) {
             Some(Value::Array(entries)) => {
                 for entry in entries {
@@ -1378,6 +1377,7 @@ impl StreamParser {
                 return;
             }
         }
+        self.deliver_text(text, events);
         self.merge_usage(Some(&frame), "prompt_eval_count", "eval_count");
         if done {
             if reached_token_limit {
@@ -1756,21 +1756,27 @@ impl StreamParser {
         self.completed_tools = std::mem::take(&mut self.pending_tools);
     }
 
-    /// Emit a text delta, enforcing the cumulative text bound. Empty deltas
-    /// are dropped; they carry no information.
-    fn deliver_text(&mut self, text: &str, events: &mut Vec<StreamEvent>) {
-        if self.phase != Phase::Streaming || text.is_empty() {
-            return;
-        }
-        let total = self.delivered_text_bytes.saturating_add(text.len());
-        if total > MAX_MODEL_TEXT_BYTES {
+    fn check_text_budget(&mut self, additional: usize, events: &mut Vec<StreamEvent>) -> bool {
+        if additional > MAX_MODEL_TEXT_BYTES - self.delivered_text_bytes {
             self.fail(
                 &format!("streamed text exceeds the {MAX_MODEL_TEXT_BYTES} byte limit"),
                 events,
             );
+            return false;
+        }
+        true
+    }
+
+    /// Emit a text delta, enforcing the cumulative text bound. Empty deltas
+    /// are dropped; they carry no information.
+    fn deliver_text(&mut self, text: &str, events: &mut Vec<StreamEvent>) {
+        if self.phase != Phase::Streaming
+            || text.is_empty()
+            || !self.check_text_budget(text.len(), events)
+        {
             return;
         }
-        self.delivered_text_bytes = total;
+        self.delivered_text_bytes += text.len();
         self.saw_non_whitespace_text |= text.chars().any(|character| !character.is_whitespace());
         events.push(StreamEvent::TextDelta(text.to_string()));
     }
@@ -3795,6 +3801,40 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_text_block_join_is_budgeted_before_publishing_the_separator() {
+        let text = "x".repeat(MAX_MODEL_TEXT_BYTES / 2 - 2);
+        let [start, delta, stop] = anthropic_text_block(0, &text);
+        let prefix = [start, delta.clone(), delta, stop].concat();
+        for (last, fits) in [("好", true), ("好!", false)] {
+            let mut stream = AgentStream::new(Provider::Anthropic, AgentProtocol::Text);
+            stream.push(prefix.as_bytes());
+            assert_eq!(stream.progress().text_bytes, MAX_MODEL_TEXT_BYTES - 4);
+            let next = sse(
+                "content_block_start",
+                &json!({
+                    "type":"content_block_start", "index":1,
+                    "content_block":{"type":"text","text":last}
+                }),
+            );
+            let events = stream.push(next.as_bytes());
+            if fits {
+                assert_eq!(
+                    events,
+                    [
+                        StreamEvent::TextDelta("\n".into()),
+                        StreamEvent::TextDelta(last.into()),
+                    ]
+                );
+                assert_eq!(stream.progress().text_bytes, MAX_MODEL_TEXT_BYTES);
+            } else {
+                assert!(matches!(events.as_slice(), [StreamEvent::Protocol(_)]));
+                assert_eq!(stream.progress().text_bytes, MAX_MODEL_TEXT_BYTES - 4);
+                assert!(stream.finish().is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn anthropic_agent_text_blocks_reject_overlap_before_any_second_block_text() {
         let left = r#"{"action":"say","message":"left "#;
         let right = r#"right"}"#;
@@ -5495,6 +5535,62 @@ mod tests {
                 )],
                 "{case}"
             );
+        }
+    }
+
+    #[test]
+    fn malformed_tool_entries_withhold_sibling_text_across_chunks_and_at_eof() {
+        let calls = json!([
+            {"index":0, "function":{"name":"say", "arguments":{"message":"draft"}}},
+            {"index":1, "function":{"name":"say", "arguments":false}},
+        ]);
+        let openai = |content: Value| {
+            openai_line(&json!({
+                "choices":[{"delta":{"content":content, "tool_calls":calls},
+                            "finish_reason":"tool_calls"}],
+                "usage":{"completion_tokens":3},
+            }))
+        };
+        let ollama = |entries: Value| {
+            ndjson_line(&json!({
+                "message":{"content":"bad", "tool_calls":entries},
+                "done":true, "eval_count":3
+            }))
+        };
+        for (provider, bad) in [
+            (Provider::OpenAiCompatible, openai(json!("bad"))),
+            (
+                Provider::OpenAiCompatible,
+                openai(json!([{"type":"text","text":"bad"}])),
+            ),
+            (Provider::Ollama, ollama(calls)),
+            (Provider::Ollama, ollama(json!({}))),
+        ] {
+            let prefix = if provider == Provider::Ollama {
+                ndjson_line(&json!({"message":{"content":"先"}}))
+            } else {
+                openai_line(&json!({"choices":[{"delta":{"content":"先"}}]}))
+            };
+            for frame in [bad.as_str(), bad.trim_end()] {
+                let body = format!("{prefix}{frame}");
+                for size in [1, 67, body.len()] {
+                    let mut stream = AgentStream::new(provider, AgentProtocol::NativeTools);
+                    let mut events = Vec::new();
+                    for chunk in body.as_bytes().chunks(size) {
+                        events.extend(stream.push(chunk));
+                    }
+                    events.extend(stream.finish());
+                    assert!(
+                        matches!(events.as_slice(),
+                            [StreamEvent::TextDelta(prior), StreamEvent::Protocol(_)] if prior == "先"
+                        ),
+                        "{provider:?}: {events:?}"
+                    );
+                    assert_eq!(stream.progress().text_bytes, "先".len());
+                    assert!(stream.progress().is_failed);
+                    assert!(stream.into_response().is_err());
+                }
+            }
         }
     }
 

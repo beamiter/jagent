@@ -2,7 +2,7 @@ use jagent::provider::MAX_RESPONSE_JSON_BYTES;
 use jagent::{
     AgentDelivery, AgentProtocol, AgentSession, AgentState, ChatConfig, FinishTurnError,
     ModelOutcome, ModelRequestError, ParseError, Provider, ProviderError, ResponseStatus,
-    SessionError, SessionResponse, SessionTurnSpec, Usage,
+    SessionError, SessionResponse, SessionResponseReport, SessionTurnSpec, Usage,
 };
 
 const BODY: &[u8] = br#"{"message":{"content":"{\"action\":\"done\",\"message\":\"4\"}"},"done":true,"done_reason":"stop","prompt_eval_count":7,"eval_count":9}"#;
@@ -35,8 +35,12 @@ fn complete_limit_is_inclusive_and_overflow_is_sticky_and_retryable() {
         if overflow {
             assert_eq!(reply.push(b" "), ResponseStatus::Failed);
             assert_eq!(reply.push(BODY), ResponseStatus::Failed);
+            let (result, report) = reply.finish_with_report(&mut session);
+            assert_eq!(report.received_bytes, MAX_RESPONSE_JSON_BYTES + 1);
+            assert!(!report.turn_consumed);
+            assert_eq!(report.usage, None);
             assert_eq!(
-                reply.finish(&mut session),
+                result,
                 Err(FinishTurnError::Provider(ProviderError::ResponseTooLarge {
                     limit: MAX_RESPONSE_JSON_BYTES,
                 }))
@@ -104,10 +108,14 @@ fn foreign_and_late_receivers_cannot_fail_or_advance_the_current_attempt() {
         let mut owner = session();
         let mut other = session();
         let mut late = receiver(&owner, delivery);
-        let foreign = receiver(&owner, delivery);
+        let mut foreign = receiver(&owner, delivery);
+        foreign.push(BODY);
         let timeout = receiver(&owner, delivery);
-        let stale = Err(FinishTurnError::Request(ModelRequestError::StaleRequest));
-        assert_eq!(foreign.finish(&mut other), stale);
+        let stale = (
+            Err(FinishTurnError::Request(ModelRequestError::StaleRequest)),
+            SessionResponseReport::default(),
+        );
+        assert_eq!(foreign.finish_with_report(&mut other), stale);
         assert_eq!(other.state(), AgentState::AwaitingModel);
         assert_eq!(other.transcript().len(), 1);
         assert_eq!(late.push(&BODY[..5]), ResponseStatus::Receiving);
@@ -117,7 +125,8 @@ fn foreign_and_late_receivers_cannot_fail_or_advance_the_current_attempt() {
         let progress = late.stream_progress();
         assert_eq!(late.push(&BODY[5..]), ResponseStatus::Stale);
         assert_eq!(late.stream_progress(), progress);
-        assert_eq!(late.finish(&mut owner), stale);
+        assert_eq!(late.received_bytes(), 5);
+        assert_eq!(late.finish_with_report(&mut owner), stale);
         assert_eq!(owner.snapshot().unwrap().to_json().unwrap(), before);
 
         let mut good = receiver(&owner, delivery);
@@ -151,4 +160,135 @@ fn transport_failure_discards_even_a_parseable_body_and_cancellation_retires_inp
         Err(FinishTurnError::Request(ModelRequestError::StaleRequest))
     );
     assert_eq!(session.state(), AgentState::Cancelled);
+}
+
+#[test]
+fn final_report_preserves_usage_across_action_failures_and_eof() {
+    let valid = std::str::from_utf8(BODY).unwrap();
+    let truncated = valid.replace("stop", "length");
+    let invalid = valid.replace(r#"\"done\""#, r#"\"private-action\""#);
+    for delivery in [AgentDelivery::Complete, AgentDelivery::Streaming] {
+        for body in [valid, &truncated, &invalid] {
+            let mut session = session();
+            let mut reply = receiver(&session, delivery);
+            for chunk in body.as_bytes().chunks(3) {
+                assert_eq!(reply.push(chunk), ResponseStatus::Receiving);
+            }
+            assert_eq!(reply.received_bytes(), body.len());
+            let (result, report) = reply.finish_with_report(&mut session);
+            assert_eq!(report.received_bytes, body.len());
+            assert_eq!(report.reached_token_limit, body == truncated);
+            assert_eq!(
+                report.usage,
+                Some(Usage {
+                    input_tokens: Some(7),
+                    output_tokens: Some(9),
+                })
+            );
+            assert!(report.turn_consumed);
+            assert_eq!(session.turns_used(), 1);
+            assert!(!format!("{report:?}").contains("private-action"));
+            if delivery == AgentDelivery::Streaming {
+                let progress = report.stream_progress.unwrap();
+                assert!(progress.is_complete);
+                assert_eq!(progress.decoded_frames, 1);
+                assert_eq!(progress.raw_response_bytes, body.len());
+            } else {
+                assert_eq!(report.stream_progress, None);
+            }
+            if body == valid {
+                assert_eq!(result, Ok(ModelOutcome::Completed("4".into())));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(FinishTurnError::Request(ModelRequestError::Session(
+                        SessionError::Protocol(_)
+                    )))
+                ));
+                assert!(session.can_retry_model());
+            }
+        }
+    }
+}
+
+#[test]
+fn stream_report_distinguishes_supplied_bytes_from_inspected_bytes() {
+    for success in [true, false] {
+        let mut session = session();
+        let mut reply = receiver(&session, AgentDelivery::Streaming);
+        let frame: &[u8] = if success { BODY } else { b"{invalid}" };
+        let bytes = [frame, b"\nignored in last chunk"].concat();
+        let status = if success {
+            ResponseStatus::Complete
+        } else {
+            ResponseStatus::Failed
+        };
+        assert_eq!(reply.push(&bytes), status);
+        assert_eq!(reply.push(b"ignored after terminal status"), status);
+        assert_eq!(reply.received_bytes(), bytes.len());
+        let (result, report) = reply.finish_with_report(&mut session);
+        let progress = report.stream_progress.unwrap();
+        assert_eq!(report.received_bytes, bytes.len());
+        assert_eq!(progress.raw_response_bytes, frame.len() + 1);
+        assert_eq!(progress.is_failed, !success);
+        assert_eq!(report.turn_consumed, success);
+        assert_eq!(report.usage.is_some(), success);
+        assert_eq!(result.is_ok(), success);
+    }
+}
+
+#[test]
+fn usage_tail_counts_only_when_the_whole_stream_validates() {
+    let config = ChatConfig {
+        base_url: "http://127.0.0.1:1234".into(),
+        model: "local-agent".into(),
+        ..ChatConfig::new(Provider::OpenAiCompatible)
+    };
+    let prefix = concat!(
+        r#"data: {"choices":[{"delta":{"content":"draft"},"finish_reason":"model_length"}]}"#,
+        "\n\n",
+        r#"data: {"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":4}}"#,
+        "\n\n"
+    );
+    for valid in [true, false] {
+        let mut session = session();
+        let mut reply = session
+            .prepare_turn(
+                &config,
+                SessionTurnSpec::new(AgentProtocol::Text, AgentDelivery::Streaming),
+            )
+            .unwrap()
+            .into_transport()
+            .1;
+        for chunk in prefix.as_bytes().chunks(1) {
+            assert_eq!(reply.push(chunk), ResponseStatus::Receiving);
+        }
+        reply.push(if valid {
+            b"data: [DONE]"
+        } else {
+            b"data: malformed"
+        });
+        let (result, report) = reply.finish_with_report(&mut session);
+        assert_eq!(report.turn_consumed, valid);
+        assert_eq!(report.reached_token_limit, valid);
+        assert_eq!(report.stream_progress.unwrap().is_complete, valid);
+        if valid {
+            assert_eq!(
+                report.usage,
+                Some(Usage {
+                    input_tokens: Some(11),
+                    output_tokens: Some(4),
+                })
+            );
+            assert_eq!(
+                result,
+                Err(FinishTurnError::Request(ModelRequestError::Session(
+                    SessionError::Protocol(ParseError::TruncatedResponse)
+                )))
+            );
+        } else {
+            assert_eq!(report.usage, None);
+            assert!(matches!(result, Err(FinishTurnError::Provider(_))));
+        }
+    }
 }

@@ -24,6 +24,7 @@ integration used by anvil, ember, forge, and frost.
 | Action protocols | Strict JSON-in-text and provider-native tools |
 | Delivery | Bounded complete-response decoding and incremental SSE/NDJSON streaming |
 | Long tasks | Prioritized session replay, bounded command output, and repeated-step diagnostics |
+| Task planning | Validate dependencies and select ready tasks within a host's concurrency limit |
 | Execution | Never performed by this crate; every command becomes a proposal requiring explicit approval |
 | Runtime coupling | None: no HTTP client, async runtime, process, PTY, storage, or UI dependency |
 | Rust baseline | Rust 1.86 (edition 2021) |
@@ -40,6 +41,8 @@ Documentation:
   content-free progress, restored review, and task completion.
 - [Long task example](examples/long_task.rs) — a compiler error preserved
   across a dozen verbose reports, with incremental input and redaction.
+- [Parallel plan example](examples/parallel_plan.rs) — resume a two-worker
+  plan, retry a failed task, and unlock review after verifying all results.
 - [Session evaluation](docs/evaluation.md) — reproducible context checks and
   optional offline model comparisons.
 - [Migration notes](docs/jterm4-migration.md) — compatibility guidance for
@@ -59,8 +62,9 @@ use `prepare_agent_request` with `AgentRequestSpec`.
 2. Call `session.prepare_turn`, inspect the replay and redaction reports,
    then call `turn.into_transport()` to get the HTTP request and its receiver.
 3. Send the request with your transport. After checking the HTTP status, feed
-   response chunks to the receiver. Call `finish` at EOF or `fail` on a
-   transport error. Both callbacks check the originating attempt.
+   response chunks to the receiver. At EOF call `finish` or use
+   `finish_with_report` to retain token counts even on an invalid action.
+   Use `fail` on transport errors. All callbacks check the originating attempt.
 4. Present each proposal for review. Only an explicit approval yields an
    `ApprovedCommand`. The integration owns execution and reports the result.
 
@@ -136,8 +140,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for chunk in response_bytes.chunks(13) {
         reply.push(chunk);
     }
-    let (outcome, usage) = reply.finish(&mut session)?;
-    assert_eq!(usage.and_then(|u| u.input_tokens), Some(20));
+    // Record provider counts before propagating any action error.
+    let (result, report) = reply.finish_with_report(&mut session);
+    assert_eq!(report.usage.and_then(|u| u.input_tokens), Some(20));
+    assert_eq!(report.received_bytes, response_bytes.len());
+    assert!(report.turn_consumed);
+    let outcome = result?;
 
     let ModelOutcome::Proposal {
         id,
@@ -274,6 +282,14 @@ payload frames, emitted text bytes, accepted argument bytes, opened tool calls,
 and completion/failure flags. It contains no model text or credentials. A
 completed transport can still have a protocol mismatch, so `into_response`
 remains the final stream check before session ingestion.
+
+## Scheduling concurrent tasks
+
+Use [`TaskPlan::ready_tasks_with_limit`](docs/integration-guide.md#schedule-concurrent-tasks)
+to select work in declaration order. With a limit of four and three tasks
+running, the plan offers at most one new task. The host manages workers,
+approvals and result verification. Run the local example with
+`cargo run --locked --example parallel_plan`.
 
 ## Retries and restored sessions
 

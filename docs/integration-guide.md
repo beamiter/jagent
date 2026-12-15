@@ -55,6 +55,27 @@ closing instruction, built-in system prompt, provider schema, and response
 decoder. `PreparedAgentRequest` retains the provider, protocol, and delivery
 mode so the integration does not have to reconstruct those choices later.
 
+## Schedule concurrent tasks
+
+Use `jagent::planning::TaskPlan` when a host coordinates multiple sessions.
+Pass two sets of task IDs to `ready_tasks_with_limit` followed by the maximum
+number of concurrent tasks. The first set contains verified completions.
+The second contains running tasks, which already occupy slots. The method
+validates both sets even if every slot is occupied. A zero limit pauses
+admission. Use `ready_tasks` to list every eligible candidate.
+
+Serialize admission decisions in the host. A projection makes no reservation,
+so two callers reading the same sets can select the same task. Record each
+admission before projecting again. On failure, remove the task from the
+running set and apply the host's retry policy. Its dependents stay blocked
+until the host verifies success. Every session keeps its own approval flow.
+The [parallel example](../examples/parallel_plan.rs) walks through recovery
+and retry with two slots.
+
+`TaskPlan::from_json` checks both incoming and canonical JSON against the
+1 MiB limit. It caps the task list and each dependency list at 256 entries
+during decoding and rejects the whole plan on overflow.
+
 ## Discover and negotiate capabilities
 
 When the transport/UI and executor/shell are separate processes, exchange a
@@ -279,6 +300,12 @@ increases their size. Inspect
 - `request_body_bytes` lets the transport enforce an equal or tighter body
   policy without logging the body.
 
+The default patterns include explicit authentication headers and literal
+username/password pairs passed to curl with `-u`, `-U`, `--user` or
+`--proxy-user`. This includes common short flag combinations like `-sSu`.
+Shell expansions, aliases and unusual quoting can escape detection.
+Keep credentials out of captured input whenever possible.
+
 Ordinary chat integrations calling `redact_secrets` or `redact_secrets_cow`
 also get decoded-field redaction for the prompt builders' canonical context.
 `PreparedHistory` debug formatting includes only the message count and the
@@ -374,6 +401,24 @@ action or generation limit consumes a turn and returns a session error under
 `FinishTurnError::Request`. A stale or foreign callback yields
 `FinishTurnError::Request(ModelRequestError::StaleRequest)` and leaves the
 session untouched. Retry remains an explicit host decision.
+
+For per-attempt accounting, call `reply.finish_with_report(&mut session)`
+in place of `finish`. It returns the action result and a
+`SessionResponseReport` as a pair. Record the report before propagating
+the result.
+
+| Outcome | Provider usage and length limit | Session turn consumed |
+|---|---|---|
+| Accepted action | As reported | Yes |
+| Invalid action or generation limit in a valid reply | As reported | Yes |
+| Invalid envelope or failed stream | No usage or limit inferred | No |
+| Stale or foreign callback | Empty report, including byte counters | No |
+
+Usage is optional. Treat a missing count as unknown. The report carries no
+prompt, response text, or headers. `received_bytes` counts full chunks passed
+to the receiver while it accepted input, including any uninspected tail in
+the last chunk. For streams, `stream_progress.raw_response_bytes` counts only
+the bytes inspected. Only the action result can produce a proposal.
 
 ### Bind asynchronous callbacks to their request
 
@@ -556,7 +601,9 @@ overhead. Invalid UTF-8 is decoded lossily. A 4 KiB sample keeps the beginning
 and end. For an unsuccessful exit or missing status, a complete diagnostic
 line of up to 1 KiB can also be retained from the omitted middle or across
 either cut. Streaming defers this scan until output exceeds 4 KiB. The scan
-recognizes common compiler, test and runtime messages and stops within the
+recognizes colored compiler errors, Go and pytest failures, Python exceptions,
+and common build tool diagnostics. It treats progress redraws as line breaks
+and counts CRLF once across chunk boundaries. The scan stops within the
 first 4 MiB or after 32,768 lines past the head. It can miss unusual, very
 long or late diagnostics. Apply the same sampling to buffered output by
 passing the original text to `observe_execution`. The report counts raw

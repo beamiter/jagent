@@ -3,7 +3,7 @@
 //! A ready task is a scheduling candidate. The caller still creates or resumes
 //! its AgentSession, obtains approvals, executes, and verifies the result.
 //! Completion and in-flight sets come from that authority on every projection.
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
@@ -224,13 +224,10 @@ impl TaskPlan {
             schema_version: PLAN_SCHEMA_VERSION,
             tasks,
         };
-        if serde_json::to_vec(&plan)
-            .map_err(|_| PlanError::InvalidJson)?
-            .len()
-            > MAX_PLAN_JSON_BYTES
-        {
-            return Err(PlanError::JsonTooLarge);
-        }
+        // All fields are JSON-safe. Stop the counting writer at the
+        // canonical wire limit instead of allocating a second plan buffer.
+        crate::json::encoded_len(&plan, MAX_PLAN_JSON_BYTES)
+            .map_err(|_| PlanError::JsonTooLarge)?;
         Ok(plan)
     }
 
@@ -246,6 +243,23 @@ impl TaskPlan {
         completed: &BTreeSet<PlanTaskId>,
         in_flight: &BTreeSet<PlanTaskId>,
     ) -> Result<Vec<&PlanTask>, PlanError> {
+        self.ready_tasks_with_limit(completed, in_flight, self.tasks.len())
+    }
+
+    /// Select ready tasks in declaration order for a pool with at most
+    /// `max_in_flight` concurrent tasks. Already running tasks occupy slots.
+    /// The whole snapshot is validated even when all slots are taken.
+    ///
+    /// The caller owns admission. Add each task actually started to
+    /// `in_flight` before projecting again. Only verified results belong in
+    /// `completed`. This method does not reserve slots or execute tasks.
+    pub fn ready_tasks_with_limit(
+        &self,
+        completed: &BTreeSet<PlanTaskId>,
+        in_flight: &BTreeSet<PlanTaskId>,
+        max_in_flight: usize,
+    ) -> Result<Vec<&PlanTask>, PlanError> {
+        let available = max_in_flight.saturating_sub(in_flight.len());
         let known: BTreeSet<_> = self.tasks.iter().map(|task| &task.id).collect();
         for id in completed.iter().chain(in_flight) {
             if !known.contains(id) {
@@ -267,7 +281,7 @@ impl TaskPlan {
                         dependency: dependency.clone(),
                     });
                 }
-                (false, None) => ready.push(task),
+                (false, None) if ready.len() < available => ready.push(task),
                 _ => {}
             }
         }
@@ -278,6 +292,10 @@ impl TaskPlan {
         serde_json::to_string(self).map_err(|_| PlanError::InvalidJson)
     }
 
+    /// Decode a bounded plan and validate all identifiers, edges and cycles.
+    /// Both received and canonical JSON must fit [`MAX_PLAN_JSON_BYTES`].
+    /// Task and dependency lists retain at most [`MAX_PLAN_TASKS`] entries
+    /// during decoding. An oversized list rejects the whole plan.
     pub fn from_json(json: &str) -> Result<Self, PlanError> {
         if json.len() > MAX_PLAN_JSON_BYTES {
             return Err(PlanError::JsonTooLarge);
@@ -290,36 +308,68 @@ impl TaskPlan {
             id: String,
             role: AgentRole,
             description: String,
-            dependencies: Vec<String>,
+            #[serde(deserialize_with = "bounded_items")]
+            dependencies: Option<Vec<String>>,
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct WirePlan {
             schema_version: u32,
-            tasks: Vec<WireTask>,
+            #[serde(deserialize_with = "bounded_items")]
+            tasks: Option<Vec<WireTask>>,
         }
         let wire: WirePlan = serde_json::from_str(json).map_err(|_| PlanError::InvalidJson)?;
         if wire.schema_version != PLAN_SCHEMA_VERSION {
             return Err(PlanError::UnsupportedVersion(wire.schema_version));
         }
-        if wire.tasks.len() > MAX_PLAN_TASKS {
-            return Err(PlanError::TooManyTasks);
-        }
         let tasks = wire
             .tasks
+            .ok_or(PlanError::TooManyTasks)?
             .into_iter()
             .map(|task| {
-                PlanTask::new(
-                    PlanTaskId::new(task.id)?,
-                    task.role,
-                    task.description,
-                    task.dependencies
-                        .into_iter()
-                        .map(PlanTaskId::new)
-                        .collect::<Result<_, _>>()?,
-                )
+                let id = PlanTaskId::new(task.id)?;
+                let dependencies = task
+                    .dependencies
+                    .ok_or_else(|| PlanError::TooManyDependencies(id.clone()))?
+                    .into_iter()
+                    .map(PlanTaskId::new)
+                    .collect::<Result<_, _>>()?;
+                PlanTask::new(id, task.role, task.description, dependencies)
             })
             .collect::<Result<_, _>>()?;
         Self::new(tasks)
     }
+}
+
+// A byte-bounded body can contain hundreds of thousands of short strings.
+// Drain excess items without materializing them. The enclosing plan maps
+// overflow (None) to the list-specific error once its task ID is known.
+fn bounded_items<'de, T: Deserialize<'de>, D: de::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<T>>, D::Error> {
+    struct Items<T>(Vec<T>);
+
+    impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Items<T> {
+        type Value = Option<Vec<T>>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a task or dependency list")
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(mut self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while self.0.len() < MAX_PLAN_TASKS {
+                let Some(item) = seq.next_element()? else {
+                    return Ok(Some(self.0));
+                };
+                self.0.push(item);
+            }
+            if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                return Ok(None);
+            }
+            Ok(Some(self.0))
+        }
+    }
+
+    deserializer.deserialize_seq(Items(Vec::new()))
 }

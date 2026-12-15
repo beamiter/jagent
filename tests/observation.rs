@@ -86,7 +86,18 @@ fn first_complete_middle_diagnostic_is_kept_with_head_and_tail() {
         "src/main.c:7: 错误：找不到声明",
         "构建失败：缺少本地依赖",
         "\x1b[1;31merror: unexpected token\x1b[0m",
+        "\x1b[1m\x1b[91merror[E0308]\x1b[0m\x1b[1m: mismatched types\x1b[0m",
+        "src/lib.c:42:8: \x1b[01;31m\x1b[Kerror:\x1b[m\x1b[K bad type",
+        "--- FAIL: TestConfiguration (0.00s)",
+        "./main.go:14:6: undefined: config",
         "ValueError: unexpected",
+        "json.decoder.JSONDecodeError: Expecting value: line 1 column 1",
+        "E       AssertionError: missing key",
+        "AssertionError",
+        "CMake Error at CMakeLists.txt:42 (find_package):",
+        "make[1]: *** [Makefile:9: build] Error 1",
+        "npm ERR! code ERESOLVE",
+        "npm error code ENOENT",
         "fatal: path missing",
         "thread 'test' panicked at tests/foo.rs:4:2",
         "error TS1234: unknown",
@@ -101,12 +112,58 @@ fn first_complete_middle_diagnostic_is_kept_with_head_and_tail() {
         let (sample, report) = streamed(log.as_bytes(), 17, 1);
         assert!(report.diagnostic_preserved, "{line}");
         assert!(sample.starts_with("head"));
-        assert!(sample.contains(line));
+        assert!(sample.contains(line), "missing {line:?}");
         assert!(!sample.contains("error: later"));
         assert!(sample.ends_with("tail"));
         let (success, report) = streamed(log.as_bytes(), 1, 0);
         assert!(!report.diagnostic_preserved);
         assert_eq!(success, sample_observation(&log));
+    }
+}
+
+#[test]
+fn progress_frames_and_traceback_headers_do_not_hide_the_failure() {
+    let detail = "json.decoder.JSONDecodeError: invalid value 配置🙂";
+    for separator in ["\r", "\r\n", "\n"] {
+        let log = [
+            "progress 10%".repeat(420),
+            "progress 100%".into(),
+            "--- PASS: TestConfiguration (0.00s)".into(),
+            "CMake Warning at CMakeLists.txt:42 (find_package):".into(),
+            "npm notice example".into(),
+            "Traceback (most recent call last):".into(),
+            "  File \"config.py\", line 10, in parse".into(),
+            detail.into(),
+            "error: later".into(),
+            "tail".repeat(1500),
+        ]
+        .join(separator);
+        let (mut s, id) = waiting();
+        s.observe(id, 1, &log).unwrap();
+        let expected = output(&s);
+        assert!(expected.contains(detail));
+        assert!(!expected.contains("Traceback"));
+        assert!(!expected.contains("error: later"));
+        for chunk in [1, 2, 17, 4096, log.len()] {
+            let (actual, report) = streamed(log.as_bytes(), chunk, 1);
+            assert_eq!(actual, expected);
+            assert!(report.diagnostic_preserved);
+        }
+    }
+}
+
+#[test]
+fn split_crlf_counts_once_and_does_not_shorten_the_diagnostic() {
+    let detail = format!("error: {}", "x".repeat(1024 - "error: ".len()));
+    let log = format!(
+        "{}{detail}\r\n{}",
+        "ok\r\n".repeat(20_000),
+        "t".repeat(4096)
+    );
+    for chunk in [1, 3, log.len()] {
+        let (sample, report) = streamed(log.as_bytes(), chunk, 1);
+        assert!(report.diagnostic_preserved);
+        assert!(sample.contains(&detail));
     }
 }
 
@@ -247,7 +304,11 @@ fn late_foreign_restored_and_cancelled_collectors_cannot_write_evidence() {
 
 #[test]
 fn diagnostic_work_is_bounded_even_for_large_buffers_and_tiny_lines() {
-    for prefix in [".".repeat(4 * 1024 * 1024), "ok\n".repeat(34_000)] {
+    for prefix in [
+        ".".repeat(4 * 1024 * 1024),
+        "ok\n".repeat(34_000),
+        "ok\r".repeat(34_000),
+    ] {
         let log = format!(
             "{prefix}\nerror: outside the search window\n{}tail",
             "t".repeat(5000)

@@ -63,6 +63,22 @@ A provider decoding error from `finish` has already retired the attempt.
 Do not call `model_failed_for` again. The existing direct path remains
 available when you want to display streamed text or inspect a decoded reply.
 
+To retain provider usage on a truncated or malformed action, switch to
+`let (result, report) = reply.finish_with_report(&mut session);` and record
+the report before applying `result?`. Existing `finish` callers keep their
+return type. Both methods consume the receiver.
+
+Complete OpenAI-compatible replies now reject malformed `choices` containers,
+and native tool replies reject legacy function calls. For multipart Text
+actions, emit objects with `type: "text"` and a string `text`. Complete replies
+still accept untyped text. Reference metadata no longer contributes action
+text. A stream can fail before displaying text from the same invalid frame.
+
+Hosts using `TaskPlan::ready_tasks` can pass the same sets to
+`ready_tasks_with_limit` with the total worker capacity as the third
+argument. Already running tasks count toward this limit. No plan or session
+snapshot migration is required.
+
 To enforce an input token limit, switch the preparation call to
 `session.prepare_turn_with_token_budget(&config, spec, limit, count_input)`.
 The host supplies its model-specific counter and reserves output space.

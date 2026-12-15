@@ -130,6 +130,7 @@ impl ObservationStream {
     /// Successful commands use head/tail sampling. On failure, one complete
     /// diagnostic line can be kept even if it crosses a sample boundary.
     /// The search stops at the first 4 MiB or 32,768 lines after the head.
+    /// Carriage-return progress updates count as lines. CRLF counts once.
     pub fn finish(
         mut self,
         session: &mut AgentSession,
@@ -176,6 +177,7 @@ impl ObservationStream {
 struct Diagnostic {
     line: Vec<u8>,
     skip_line: bool,
+    after_cr: bool,
     lines: usize,
     found_end: Option<u64>,
 }
@@ -194,6 +196,7 @@ impl Diagnostic {
         }
         let mut offset = offset;
         let mut bytes = &bytes[..bytes.len().min(SCAN_BYTES - offset as usize)];
+        let line_break = |&b: &u8| matches!(b, b'\r' | b'\n');
         if offset == 0 {
             // Both callers supply at least one complete sample initially.
             // Rewind to the first potentially split line, but no further
@@ -201,23 +204,31 @@ impl Diagnostic {
             let prefix = bytes[HEAD - MAX_DIAGNOSTIC_BYTES - 1..HEAD]
                 .iter()
                 .rev()
-                .position(|&b| b == b'\n');
+                .position(line_break);
             self.skip_line = prefix.is_none();
             let start = HEAD - prefix.unwrap_or(0);
+            self.after_cr = bytes[start - 1] == b'\r';
             bytes = &bytes[start..];
             offset = start as u64;
         }
-        for part in bytes.split_inclusive(|&b| b == b'\n') {
+        for part in bytes.split_inclusive(line_break) {
             offset = offset.saturating_add(part.len() as u64);
-            let line = part.strip_suffix(b"\n").unwrap_or(part);
+            // Count a progress redraw immediately, then skip a paired LF
+            // even when it arrives in another chunk.
+            let paired_lf = self.after_cr && part == b"\n";
+            self.after_cr = part.ends_with(b"\r");
+            if paired_lf {
+                continue;
+            }
+            let complete = self.after_cr || part.ends_with(b"\n");
+            let line = &part[..part.len() - usize::from(complete)];
             self.skip_line |= line.len() > MAX_DIAGNOSTIC_BYTES - self.line.len();
             if !self.skip_line {
                 self.line.extend_from_slice(line);
             }
-            if line.len() != part.len() {
-                let body_end = offset - 1 - u64::from(self.line.ends_with(b"\r"));
+            if complete {
                 if !self.skip_line
-                    && body_end > HEAD as u64
+                    && offset - 1 > HEAD as u64
                     && std::str::from_utf8(&self.line).is_ok_and(is_diagnostic)
                 {
                     self.found_end = Some(offset);
@@ -239,9 +250,8 @@ impl Diagnostic {
         if total <= MAX_OBSERVATION_BYTES as u64 || start >= total - TAIL as u64 {
             return None;
         }
-        let line = std::str::from_utf8(&self.line).ok()?;
         Some(PreservedLine {
-            text: line.strip_suffix('\r').unwrap_or(line),
+            text: std::str::from_utf8(&self.line).ok()?,
             before: start.min(HEAD as u64) as usize,
             after: (total - end).min(TAIL as u64) as usize,
         })
@@ -255,15 +265,20 @@ fn is_diagnostic(line: &str) -> bool {
     PATTERN
         .get_or_init(|| {
             Regex::new(concat!(
-                r"(?i)(?:^|: )(?:[ \t]|\x1b\[[0-9;]*m)*(?:",
-                r"error(?:\[[a-z0-9_-]+\]| [a-z]+[0-9]+)?:|fatal(?: error)?:|",
-                r"\[error\]|panic:|fail(?:ed)?(?:[: \t]|$)|[a-z_]+(?:error|exception):|",
+                r"(?i)(?:^|: )(?:[ \t]|\x1b\[[0-9;]*[mK])*(?:",
+                r"error(?:\[[a-z0-9_-]+\]| [a-z]+[0-9]+)?(?:\x1b\[[0-9;]*m)*:|",
+                r"fatal(?: error)?:|\[error\]|panic:|fail(?:ed)?(?:[: \t]|$)|",
+                r"--- FAIL: |\S+\.go:[0-9]+:[0-9]+: |",
+                // Skip the generic traceback header and keep the exception.
+                r"(?:E[ \t]+)?(?:[a-z_][a-z0-9_]*\.)*",
+                r"(?:[a-z_][a-z0-9_]*(?:error|exception):|exception:|assertionerror$)|",
+                r"cmake error(?: at | in |:)|make(?:\[[0-9]+\])?: \*\*\* |npm (?:ERR!|error) |",
                 r"(?:致命错误|错误|异常|(?:编译|构建|测试)?失败)[:：]|",
                 r"thread .* panicked at )",
             ))
             .expect("fixed diagnostic expression")
         })
-        .is_match(line.strip_suffix('\r').unwrap_or(line))
+        .is_match(line)
 }
 
 pub(super) fn sample_failure(text: &str) -> String {

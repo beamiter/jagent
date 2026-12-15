@@ -5,6 +5,32 @@ measure provider generation speed, HTTP latency, terminal rendering, or total
 task completion time. Both implementations preserve the same byte budgets,
 protocol validation, and explicit command-review boundary.
 
+## 2026-12-15 snapshot restoration
+
+The [snapshot benchmark](../examples/bench_snapshot.rs) compares
+[`18bbb3b`](https://github.com/beamiter/jagent/commit/18bbb3bf2941c5f1ccf30b01e4900dbf09303ab9)
+with the updated validator. It now checks each observation against the
+preceding approval and reads execution diagnostics in place. This avoids
+two hash tables and repeated string formatting on failed commands.
+
+| Outcomes for 63 commands | Baseline | Updated | Time change |
+|---|---:|---:|---:|
+| Normal exits | 55.136 µs | 37.783 µs | -31.5% |
+| Cancelled with partial output | 209.389 µs | 68.135 µs | -67.5% |
+
+Each operation clones a typed snapshot, restores the session and drops it.
+Both fixtures have 127 entries and end at the turn limit. The example checks
+that restoration preserves the encoded JSON outside the timed loop.
+The timings exclude JSON encoding, decoding and storage.
+
+Run `cargo +1.86.0 run --locked --release --example bench_snapshot` on both
+revisions, copying the example into the baseline. Both builds used the same
+lockfile. The [raw samples](benchmarks/2026-12-15-snapshot-cpu.csv) record
+nine interleaved processes per build on one pinned Linux CPU. Each cell
+shows the median of those processes. Each process reports the median of
+11 batches of 300 operations after three warmups. Shared host load can
+affect small differences.
+
 ## 2026-12-15 session replay and snapshot accounting
 
 The [session benchmark](../examples/bench_session.rs) compares

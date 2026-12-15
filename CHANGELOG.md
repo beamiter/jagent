@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Snapshot validation checks adjacent proposal outcomes directly and reads
+  execution diagnostics without formatting candidate strings. Version-1
+  snapshots keep their wire format.
+- Failed command sampling recognizes carriage-return progress updates,
+  colored compiler messages and more Go, Python, Make, CMake and npm failures.
+- Task plan decoding bounds task and dependency list allocations. Canonical
+  size validation uses a counting writer.
 - Long sessions prioritize the current request, review feedback, recent
   results, the latest failure and up to two results named together in user
   input. The matcher recognizes filenames next to Chinese prose. Truncated
@@ -35,6 +42,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `SessionResponse::finish_with_report` separates the action result from
+  provider usage, generation limits, bytes, stream progress and turn usage.
+  Valid replies keep their counts even when action validation fails.
+- `TaskPlan::ready_tasks_with_limit` accounts for occupied slots and checks
+  all runtime dependencies before offering work. The
+  [parallel plan example](examples/parallel_plan.rs) demonstrates retries.
 - `AgentSession::prepare_turn_with_token_budget` accepts a model-specific
   input counter. It measures the final redacted provider body and reduces
   optional replay history within the caller's byte ceiling. A typed
@@ -289,6 +302,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Complete OpenAI-compatible replies reject malformed choices containers
+  and conflicting legacy tool calls. Agent Text actions ignore reference
+  metadata and reject malformed multipart entries.
+- OpenAI-compatible and Ollama streams validate tool fragments before
+  emitting text from the same frame. Anthropic text block joins check the
+  combined byte limit before emitting a separator.
 - An oversized optional thought no longer blocks earlier command results
   that still fit the session replay budget.
 - OpenAI-compatible streams classify Mistral `model_length` and `error`
@@ -475,6 +494,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- History redaction covers literal curl username/password arguments and
+  additional explicit authentication headers, including quoted header dumps.
 - Network-to-interpreter warnings now follow downloaded bytes across an entire
   shell pipeline instead of checking only the adjacent stage, so filters such
   as `tee` or `sed` cannot hide a later interpreter. The stdin-interpreter set

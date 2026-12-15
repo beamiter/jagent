@@ -71,8 +71,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for chunk in response_bytes.chunks(13) {
         reply.push(chunk);
     }
-    let (outcome, usage) = reply.finish(&mut session)?;
-    assert_eq!(usage.and_then(|usage| usage.input_tokens), Some(20));
+    // Record provider counts before propagating any action error.
+    let (result, report) = reply.finish_with_report(&mut session);
+    assert_eq!(report.usage.and_then(|u| u.input_tokens), Some(20));
+    assert_eq!(report.received_bytes, response_bytes.len());
+    assert!(report.turn_consumed);
+    let outcome = result?;
 
     let ModelOutcome::Proposal {
         id,

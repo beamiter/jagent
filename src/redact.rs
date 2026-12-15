@@ -6,8 +6,8 @@
 //! accidents — not to be a general DLP. Patterns are conservative: we only
 //! match shapes whose false-positive rate is essentially zero (major provider
 //! API-token prefixes, AWS credentials, GitHub/GitLab PATs, Slack tokens,
-//! JWTs, private-key blocks, credentialed URLs, and explicit authorization
-//! headers). Generic
+//! JWTs, private-key blocks, credentialed URLs, curl user/password options,
+//! and explicit authorization headers). Generic
 //! "looks like a hex string" detection would gut routine command output
 //! (git SHAs, hashes) so we deliberately avoid it.
 //!
@@ -21,6 +21,7 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 const PRIVATE_KEY_REPLACEMENT: &str = "[REDACTED:private-key]";
+const CURL_CREDENTIAL_REPLACEMENT: &str = "[REDACTED:curl-user]";
 
 // Share one list between bare, quoted and compound shell settings. Provider
 // names such as OPENAI_API_KEY and AWS_SESSION_TOKEN follow the suffix rules.
@@ -265,22 +266,24 @@ fn patterns() -> &'static SecretPatterns {
                 "${scheme} [REDACTED:basic-credentials]",
                 r"(?i)(?P<scheme>\bbasic)[ \t]+[A-Za-z0-9+/]{12,}={0,2}",
             ),
-            // Less standardized authorization schemes are only recognized
-            // behind an explicit header name to avoid redacting prose.
+            // Explicit headers (including JSON header dumps) permit shorter
+            // credentials than prose. A Basic user:password can encode to
+            // just four characters. Include JSON-escaped slashes and keep
+            // specific markers already emitted.
             (
                 "${prefix}[REDACTED:authorization-credential]",
                 framed_credential!(
-                    r"(?i)(?P<prefix>\bauthorization[ \t]*:[ \t]*(?:token|api[-_]?key)[ \t]+)",
-                    r"[A-Za-z0-9._~+/=\-]",
-                    "16",
+                    r#"(?i)(?P<prefix>\b(?:authorization["']?[ \t]*:[ \t]*["']?(?:token|api[-_]?key|basic|bearer)[ \t]+|(?:private-token|x-auth-token|x-amz-security-token)["']?[ \t]*:[ \t]*["']?))"#,
+                    r"(?:[A-Za-z0-9._~+/:@%=\-]|\\/)",
+                    "4",
                 ),
             ),
             (
                 "${prefix}[REDACTED:api-key]",
                 framed_credential!(
-                    r"(?i)(?P<prefix>\b(?:x-api-key|api-key)[ \t]*:[ \t]*)",
-                    r"[A-Za-z0-9._~+/=\-]",
-                    "16",
+                    r#"(?i)(?P<prefix>\b(?:x-api-key|api-key)["']?[ \t]*:[ \t]*["']?)"#,
+                    r"(?:[A-Za-z0-9._~+/:@%=\-]|\\/)",
+                    "8",
                 ),
             ),
         ];
@@ -311,21 +314,126 @@ pub(crate) fn redact_plain_secrets_cow(input: &str) -> Cow<'_, str> {
     // One negative scan can skip all replacements for clean ASCII. Unicode
     // boundaries can make a combined scan slower, so keep the ordered path
     // for non-ASCII input and for every candidate the precheck finds.
-    if input.is_ascii() && !patterns.ascii_may_match(input) {
-        return Cow::Borrowed(input);
+    let mut current = Cow::Borrowed(input);
+    if !input.is_ascii() || patterns.ascii_may_match(input) {
+        current = redact_compound_shell_credentials(input);
+        for pattern in patterns.ordered() {
+            if pattern.regex.is_match(&current) {
+                current = Cow::Owned(
+                    pattern
+                        .regex
+                        .replace_all(&current, pattern.replacement)
+                        .into_owned(),
+                );
+            }
+        }
     }
-    let mut current = redact_compound_shell_credentials(input);
-    for pattern in patterns.ordered() {
-        if pattern.regex.is_match(&current) {
-            current = Cow::Owned(
-                pattern
-                    .regex
-                    .replace_all(&current, pattern.replacement)
-                    .into_owned(),
-            );
+    if current.contains("curl") {
+        if let Some(scrubbed) = redact_curl_credentials(&current) {
+            return Cow::Owned(scrubbed);
         }
     }
     current
+}
+
+// An empty slice requests the next word. Only skip known flag-only
+// options in a cluster. For example, -sSu takes a user, but -duser:...
+// supplies data and -Huser:... supplies a header.
+fn curl_user_argument(word: &str) -> Option<&str> {
+    if word.starts_with("--") {
+        return match word {
+            "--user" | "--proxy-user" => Some(""),
+            _ => word
+                .strip_prefix("--user=")
+                .or_else(|| word.strip_prefix("--proxy-user="))
+                .filter(|value| !value.is_empty()),
+        };
+    }
+    word.strip_prefix('-')?
+        .trim_start_matches([
+            's', 'S', 'f', 'L', 'k', 'v', 'i', 'I', 'q', 'g', 'N', '4', '6',
+        ])
+        .strip_prefix(['u', 'U'])
+}
+
+// Scan literal curl arguments without collecting words or interpreting
+// shell expansions. A user:password pair can put a token on either side of
+// the colon. Keep the option but mask the whole word, including quoted parts.
+fn redact_curl_credentials(input: &str) -> Option<String> {
+    // Skip word scanning for ordinary --url and --user-agent options.
+    if !input
+        .split_ascii_whitespace()
+        .any(|word| curl_user_argument(word.trim_end_matches('\\')).is_some())
+    {
+        return None;
+    }
+    // Before a command, quotes can be punctuation in prose (e.g. "here's").
+    // Apply shell quoting only to the arguments. Shell word separators are
+    // ASCII, so a nonbreaking space in a password remains part of the word.
+    static PLAIN: OnceLock<Regex> = OnceLock::new();
+    static WORD: OnceLock<Regex> = OnceLock::new();
+    let plain = PLAIN
+        .get_or_init(|| Regex::new(r"[^ \t\r\n;&|()<>]+").expect("command word pattern compiles"));
+    let words = WORD.get_or_init(|| {
+        Regex::new(concat!(
+            r"\\\r?\n|[;&|()\r\n]|",
+            r#"(?:\\\r?\n|\\[^\r\n]|[^ \t\r\n\\'";&|()<>]|'[^'\r\n]*'?|"(?:\\\r?\n|\\[^\r\n]|[^"\\\r\n])*"?)+"#,
+        ))
+        .expect("curl argument pattern compiles")
+    });
+    let mut output = None;
+    let mut copied = 0;
+    let mut in_curl = false;
+    let mut expect_pair = false;
+    let mut cursor = 0;
+    while let Some(found) = (if in_curl { words } else { plain }).find_at(input, cursor) {
+        cursor = found.end();
+        let word = found
+            .as_str()
+            .trim_end_matches("\\\n")
+            .trim_end_matches("\\\r\n")
+            .trim_end_matches('`');
+        if word.is_empty() {
+            continue;
+        }
+        if matches!(word, ";" | "&" | "|" | "(" | ")" | "\r" | "\n" | "--") {
+            in_curl = false;
+            expect_pair = false;
+            continue;
+        }
+        if !in_curl {
+            let word = word.trim_start_matches('`');
+            in_curl = !word.contains("://")
+                && matches!(word.rsplit(['/', '\\']).next(), Some("curl" | "curl.exe"));
+            continue;
+        }
+        let value = if std::mem::take(&mut expect_pair) {
+            word
+        } else {
+            match curl_user_argument(word) {
+                Some("") => {
+                    expect_pair = true;
+                    continue;
+                }
+                Some(value) => value,
+                None => continue,
+            }
+        };
+        if !value.contains(':')
+            || matches!(value, ":" | "':'" | "\":\"" | CURL_CREDENTIAL_REPLACEMENT)
+        {
+            continue;
+        }
+        let sanitized = output.get_or_insert_with(|| String::with_capacity(input.len()));
+        let end = found.start() + word.len();
+        sanitized.push_str(&input[copied..end - value.len()]);
+        sanitized.push_str(CURL_CREDENTIAL_REPLACEMENT);
+        copied = end;
+    }
+    output.map(|mut sanitized| {
+        sanitized.push_str(&input[copied..]);
+        sanitized
+    })
 }
 
 fn redact_compound_shell_credentials(input: &str) -> Cow<'_, str> {
@@ -757,6 +865,121 @@ mod tests {
         let out = redact_secrets(&format!("Authorization: Basic {encoded}"));
         assert_eq!(out, "Authorization: Basic [REDACTED:basic-credentials]");
         assert!(!out.contains(encoded));
+    }
+
+    #[test]
+    fn short_and_quoted_credentials_require_explicit_headers() {
+        let input =
+            r#"{"Authorization":"Basic YTpi","X-API-Key": "fixture1","Accept":"text/plain"}"#;
+        let expected = r#"{"Authorization":"Basic [REDACTED:authorization-credential]","X-API-Key": "[REDACTED:api-key]","Accept":"text/plain"}"#;
+        assert_eq!(redact_secrets_cow(input), expected);
+        assert!(matches!(redact_secrets_cow(expected), Cow::Borrowed(_)));
+        assert_eq!(
+            redact_secrets_cow("X-Auth-Token: fictitious:tail\nX-Api-Key: fictitious%2Ftail"),
+            "X-Auth-Token: [REDACTED:authorization-credential]\nX-Api-Key: [REDACTED:api-key]"
+        );
+        assert_eq!(
+            redact_secrets_cow(r#"{"Authorization":"Basic dXNlcj9w\/w=="}"#),
+            r#"{"Authorization":"Basic [REDACTED:authorization-credential]"}"#
+        );
+        for header in [
+            "Proxy-Authorization: Basic ",
+            "Authorization: Bearer ",
+            "'authorization': 'Token ",
+            "Private-Token: ",
+            "X-Auth-Token:\t",
+            "X-Amz-Security-Token: ",
+        ] {
+            let input = format!("{header}test/123+==\r\nAccept: text/plain");
+            assert_eq!(
+                redact_secrets_cow(&input),
+                format!("{header}[REDACTED:authorization-credential]\r\nAccept: text/plain")
+            );
+        }
+        for safe in [
+            "basic YTpi and bearer test/123+==",
+            "Authorization: Digest",
+            "Authorization-Info: token abcdefgh",
+            "X-Auth-Token-Expiry: tomorrow",
+        ] {
+            assert!(matches!(redact_secrets_cow(safe), Cow::Borrowed(_)));
+        }
+    }
+
+    #[test]
+    fn curl_authentication_pairs_keep_other_arguments_and_commands() {
+        assert!(!patterns().ascii_may_match("curl -sS https://example.test/"));
+        for (input, expected) in [
+            (
+                "curl -fsSLu user:fixture -kvUproxy:fixture https://example.test",
+                "curl -fsSLu [REDACTED:curl-user] -kvU[REDACTED:curl-user] https://example.test",
+            ),
+            (
+                "curl -sSu alice:fixture",
+                "curl -sSu [REDACTED:curl-user]",
+            ),
+            (
+                r#"curl -sS -u "first:fixture with spaces" --proxy-user=proxy:'a;b' https://example.test"#,
+                "curl -sS -u [REDACTED:curl-user] --proxy-user=[REDACTED:curl-user] https://example.test",
+            ),
+            (
+                r#"/usr/bin/curl -uuser:escaped\ space -U proxy:one:two; sort -u host:port"#,
+                "/usr/bin/curl -u[REDACTED:curl-user] -U [REDACTED:curl-user]; sort -u host:port",
+            ),
+            (
+                "curl.exe \\\n--user 'fixture:' | other -u keep:this",
+                "curl.exe \\\n--user [REDACTED:curl-user] | other -u keep:this",
+            ),
+            (
+                "curl --user name:fixt\\\nure>log",
+                "curl --user [REDACTED:curl-user]>log",
+            ),
+            (
+                "curl -u\\\n alice:fixture https://example.test",
+                "curl -u\\\n [REDACTED:curl-user] https://example.test",
+            ),
+            (
+                "here's a sample: curl --user alice:fixture",
+                "here's a sample: curl --user [REDACTED:curl-user]",
+            ),
+            (
+                "Try `curl -u alice:fixture` now",
+                "Try `curl -u [REDACTED:curl-user]` now",
+            ),
+            (
+                "curl --user\\\r\n alice:fixture\u{a0}tail https://example.test",
+                "curl --user\\\r\n [REDACTED:curl-user] https://example.test",
+            ),
+            (
+                "curl --user=:fixture && curl -U'名字:示例'\r\nkeep",
+                "curl --user=[REDACTED:curl-user] && curl -U[REDACTED:curl-user]\r\nkeep",
+            ),
+            (
+                "curl --proxy-user 'user:cut off\nnext line",
+                "curl --proxy-user [REDACTED:curl-user]\nnext line",
+            ),
+        ] {
+            assert_eq!(redact_secrets_cow(input), expected);
+            assert!(matches!(redact_secrets_cow(expected), Cow::Borrowed(_)));
+        }
+        for safe in [
+            "curl -sS -Huser:label -duser:sample https://example.test",
+            "curl --user= https://example.test",
+            "sort -u host:port",
+            "mycurl --user name:value",
+            "other https://example.test/curl -u name:value",
+            "curl --user prompt --url https://example.test",
+            "curl --url https://example.test --user-agent agent:version",
+            "curl --negotiate -u : https://example.test",
+            "curl -- -u user:argument",
+            "curl --data 'sort -u host:port' https://example.test",
+            "curl https://example.test\nsort -u host:port",
+        ] {
+            assert!(
+                matches!(redact_secrets_cow(safe), Cow::Borrowed(_)),
+                "{safe}"
+            );
+        }
     }
 
     #[test]

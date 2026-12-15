@@ -12,6 +12,10 @@
 //!   input allowance using the host's tokenizer on the final provider body.
 //! - [`PreparedSessionTurn::into_transport`] — separate the HTTP request from
 //!   a bounded [`SessionResponse`] that checks the attempt when it finishes.
+//! - [`SessionResponse::finish_with_report`] — read provider counts and final
+//!   stream progress even when a decoded reply fails action validation.
+//! - [`planning::TaskPlan::ready_tasks_with_limit`] — select eligible tasks
+//!   for the free slots in a caller-managed worker pool.
 //! - [`agent`] — the request path for caller-managed histories. It binds
 //!   one action protocol to the matching prompt, provider schema, delivery
 //!   mode, history policy, and response decoder.
@@ -113,8 +117,9 @@ pub use session::{
     ModelOutcome, ModelRequestError, ModelRequestToken, ObservationReport, ObservationStream,
     ParseError, PendingProposal, PrepareTurnError, PreparedSessionTurn, ProposalId, ProposalStatus,
     Repetition, ResponseStatus, SessionError, SessionPrompt, SessionPromptReport, SessionResponse,
-    SessionTurnSpec, TokenBudgetError, Turn, MAX_ACTION_JSON_BYTES, MAX_AGENT_SNAPSHOT_JSON_BYTES,
-    MAX_OBSERVATION_BYTES, MAX_SESSION_REPLAY_BYTES, MAX_SESSION_TURNS,
+    SessionResponseReport, SessionTurnSpec, TokenBudgetError, Turn, MAX_ACTION_JSON_BYTES,
+    MAX_AGENT_SNAPSHOT_JSON_BYTES, MAX_OBSERVATION_BYTES, MAX_SESSION_REPLAY_BYTES,
+    MAX_SESSION_TURNS,
 };
 pub use stream::{StreamEvent, StreamParser, StreamProgress};
 pub use tools::{AgentProtocol, ToolCall, ToolResponse};

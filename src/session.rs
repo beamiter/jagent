@@ -12,7 +12,7 @@ mod repetition;
 pub use context::{SessionPrompt, SessionPromptReport};
 pub use observation::{ObservationReport, ObservationStream};
 pub use prepare::{PrepareTurnError, PreparedSessionTurn, SessionTurnSpec, TokenBudgetError};
-pub use receive::{FinishTurnError, ResponseStatus, SessionResponse};
+pub use receive::{FinishTurnError, ResponseStatus, SessionResponse, SessionResponseReport};
 pub use repetition::Repetition;
 
 use crate::provider::json_string_contents_len;
@@ -27,7 +27,6 @@ use serde::de::{self, DeserializeSeed, Deserializer, VariantAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1293,10 +1292,9 @@ impl AgentSession {
             }, diagnostic @ Turn::ProtocolError(_)] => {
                 !is_documented_execution_result(Some(diagnostic), *id)
             }
-            [diagnostic @ Turn::ProtocolError(message)] if self.transcript_truncated => {
+            [Turn::ProtocolError(message)] if self.transcript_truncated => {
                 // Legacy compaction may retain the outcome after its review card is gone.
-                !execution_diagnostic_proposal_id(message)
-                    .is_some_and(|id| is_documented_execution_result(Some(diagnostic), id))
+                parse_execution_diagnostic(message).is_none()
             }
             [.., Turn::ProtocolError(_)] => true,
             _ => false,
@@ -1899,8 +1897,6 @@ struct SnapshotTranscriptFacts {
     transcript_bytes: TranscriptBytes,
     highest_proposal_id: u64,
     pending_proposal: Option<(ProposalId, usize)>,
-    proposal_statuses: HashMap<ProposalId, (ProposalStatus, usize)>,
-    observed_proposals: HashSet<ProposalId>,
     model_actions: u32,
     model_attempt_diagnostics: u32,
 }
@@ -2017,7 +2013,6 @@ fn validate_snapshot_transcript(
                     ));
                 }
                 facts.highest_proposal_id = id.get();
-                facts.proposal_statuses.insert(*id, (*status, index));
                 if *status == ProposalStatus::Pending
                     && facts.pending_proposal.replace((*id, index)).is_some()
                 {
@@ -2036,14 +2031,13 @@ fn validate_snapshot_transcript(
                         "observation violates its safety bounds",
                     ));
                 }
-                let approved_immediately_before = facts
-                    .proposal_statuses
-                    .get(proposal_id)
-                    .is_some_and(|(status, proposal_index)| {
-                        *status == ProposalStatus::Approved
-                            && proposal_index.checked_add(1) == Some(index)
-                    });
-                if !approved_immediately_before || !facts.observed_proposals.insert(*proposal_id) {
+                // Strictly increasing proposal ids and immediate adjacency
+                // already rule out a second observation for the same id.
+                if !matches!(
+                    transcript[..index].last(),
+                    Some(Turn::AssistantProposed { id, status: ProposalStatus::Approved, .. })
+                        if id == proposal_id
+                ) {
                     return Err(AgentSnapshotError::Invalid(
                         "observation does not immediately follow one previously unobserved approved proposal",
                     ));
@@ -2212,9 +2206,11 @@ fn validate_snapshot_lifecycle(
         }
         AgentState::AwaitingObservation { proposal_id }
             if facts.pending_proposal.is_none()
-                && facts.proposal_statuses.get(&proposal_id)
-                    == Some(&(ProposalStatus::Approved, final_index))
-                && !facts.observed_proposals.contains(&proposal_id) => {}
+                && matches!(
+                    final_turn,
+                    Turn::AssistantProposed { id, status: ProposalStatus::Approved, .. }
+                        if *id == proposal_id
+                ) => {}
         AgentState::AwaitingObservation { .. } => {
             return Err(AgentSnapshotError::Invalid(
                 "observation state does not identify the final unobserved approved proposal",
@@ -2289,18 +2285,16 @@ fn validate_snapshot_lifecycle(
         ));
     }
 
-    for (proposal_id, (status, index)) in &facts.proposal_statuses {
-        if *status != ProposalStatus::Approved || facts.observed_proposals.contains(proposal_id) {
-            continue;
-        }
-        let is_current_execution = matches!(
-            snapshot.state,
-            AgentState::AwaitingObservation {
-                proposal_id: current
-            } if current == *proposal_id
-        );
-        if !is_current_execution
-            && !is_documented_execution_result(snapshot.transcript.get(index + 1), *proposal_id)
+    // The final card was checked above. Every earlier approval must have
+    // its own immediate outcome, as required by transcript compaction.
+    for pair in snapshot.transcript.windows(2) {
+        if matches!(
+            pair[0],
+            Turn::AssistantProposed {
+                status: ProposalStatus::Approved,
+                ..
+            }
+        ) && !is_bound_transcript_pair(&pair[0], &pair[1])
         {
             return Err(AgentSnapshotError::Invalid(
                 "approved proposal execution lifecycle is inconsistent",
@@ -2310,18 +2304,50 @@ fn validate_snapshot_lifecycle(
     Ok(())
 }
 
-fn execution_diagnostic_proposal_id(message: &str) -> Option<ProposalId> {
-    let message = message
-        .strip_prefix(COMMAND_EXECUTION_DIAGNOSTIC_PREFIX)
-        .or_else(|| message.strip_prefix(LEGACY_EXECUTION_DIAGNOSTIC_PREFIX))?;
-    let (id, _) = message.split_once([' ', '\''])?;
-    id.parse().ok().map(ProposalId)
-}
-
 #[derive(PartialEq, Eq)]
 enum ExecutionDiagnostic {
     Interrupted,
     Failure,
+}
+
+// Match the two version-1 spellings in place. Long failure histories are
+// revisited during validation, compaction and replay.
+fn parse_execution_diagnostic(message: &str) -> Option<(ProposalId, ExecutionDiagnostic)> {
+    fn parse_id(text: &str) -> Option<ProposalId> {
+        // Accept exactly the unsigned decimal spelling emitted by Display.
+        if text.starts_with('+') || (text.starts_with('0') && text.len() != 1) {
+            return None;
+        }
+        text.parse().ok().map(ProposalId)
+    }
+
+    if let Some(rest) = message.strip_prefix(LEGACY_EXECUTION_DIAGNOSTIC_PREFIX) {
+        let id = rest.strip_suffix("'s output was observed; its result is unknown")?;
+        return Some((parse_id(id)?, ExecutionDiagnostic::Interrupted));
+    }
+
+    let (id, result) = message
+        .strip_prefix(COMMAND_EXECUTION_DIAGNOSTIC_PREFIX)?
+        .split_once(' ')?;
+    let id = parse_id(id)?;
+    if result
+        == "has an unknown result: the application exited before its output was observed; \
+            no normal exit status was available"
+    {
+        return Some((id, ExecutionDiagnostic::Interrupted));
+    }
+
+    let (failure, suffix) = result.split_once("; no normal exit status was available.")?;
+    if !matches!(failure, "failed to start" | "timed out" | "was cancelled") {
+        return None;
+    }
+    if !suffix.is_empty() {
+        let detail = suffix.strip_prefix(" Untrusted diagnostic or partial output:\n")?;
+        if detail.len() > MAX_OBSERVATION_BYTES || detail.trim().is_empty() {
+            return None;
+        }
+    }
+    Some((id, ExecutionDiagnostic::Failure))
 }
 
 fn execution_diagnostic(
@@ -2331,41 +2357,8 @@ fn execution_diagnostic(
     let Some(Turn::ProtocolError(message)) = turn else {
         return None;
     };
-    let proposal_id = proposal_id.get();
-
-    // Snapshot schema version 1 spans both spellings. The older form is kept
-    // for compatibility; new sessions emit the proposal-bound diagnostic form.
-    if message
-        == &format!(
-            "{LEGACY_EXECUTION_DIAGNOSTIC_PREFIX}{proposal_id}'s output was observed; its \
-             result is unknown"
-        )
-        || message
-            == &format!(
-                "{COMMAND_EXECUTION_DIAGNOSTIC_PREFIX}{proposal_id} has an unknown result: the \
-                 application exited before its output was observed; no normal exit status was \
-                 available"
-            )
-    {
-        return Some(ExecutionDiagnostic::Interrupted);
-    }
-
-    ["failed to start", "timed out", "was cancelled"]
-        .into_iter()
-        .any(|failure| {
-            let prefix = format!(
-                "{COMMAND_EXECUTION_DIAGNOSTIC_PREFIX}{proposal_id} {failure}; no normal exit \
-                 status was available"
-            );
-            if message == &format!("{prefix}.") {
-                return true;
-            }
-            let detail_prefix = format!("{prefix}. Untrusted diagnostic or partial output:\n");
-            message.strip_prefix(&detail_prefix).is_some_and(|detail| {
-                !detail.trim().is_empty() && detail.len() <= MAX_OBSERVATION_BYTES
-            })
-        })
-        .then_some(ExecutionDiagnostic::Failure)
+    let (id, outcome) = parse_execution_diagnostic(message)?;
+    (id == proposal_id).then_some(outcome)
 }
 
 fn is_documented_execution_result(turn: Option<&Turn>, proposal_id: ProposalId) -> bool {
@@ -3629,6 +3622,48 @@ mod tests {
             Err(AgentSnapshotError::Invalid(reason))
                 if reason.contains("turn counter")
         ));
+    }
+
+    #[test]
+    fn compacted_execution_history_keeps_exact_diagnostic_bindings_across_retries() {
+        let mut session = AgentSession::new(100);
+        session.submit_user("inspect").unwrap();
+        for _ in 0..70 {
+            let id = accept_run_proposal(&mut session, "pwd");
+            let _approved = session.approve(id).unwrap();
+            if id.get() % 2 == 1 {
+                session.observe(id, 0, "/workspace").unwrap();
+            } else {
+                session
+                    .observe_execution_failure(id, CommandExecutionFailure::Cancelled, "partial")
+                    .unwrap();
+            }
+        }
+        session.model_failed("first attempt").unwrap();
+        session.retry_model().unwrap();
+        session.model_failed("second attempt").unwrap();
+        assert!(session.transcript_truncated());
+        assert_snapshot_roundtrips(&session);
+
+        let snapshot = session.snapshot().unwrap();
+        let [.., Turn::ProtocolError(diagnostic), Turn::ProtocolError(retry)] =
+            snapshot.transcript()
+        else {
+            panic!("expected the execution result followed by one retry diagnostic");
+        };
+        assert_eq!(retry, "second attempt");
+        for forged in [
+            diagnostic.replace("#70", "#69"),
+            diagnostic.replace("#70", "#070"),
+            diagnostic.replace("#70", "#+70"),
+            diagnostic.replace("available.", "available"),
+            diagnostic.replace(":\npartial", ":\n  "),
+        ] {
+            let mut invalid = snapshot.clone();
+            let index = invalid.transcript.len() - 2;
+            invalid.transcript[index] = Turn::ProtocolError(forged);
+            assert!(AgentSession::restore(invalid).is_err());
+        }
     }
 
     #[test]
